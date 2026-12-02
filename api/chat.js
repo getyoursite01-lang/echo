@@ -18,7 +18,8 @@ const FALLBACK_MODEL = "openai/gpt-oss-20b";
 const MAX_TOTAL_CHARS = 18000;
 const MAX_MESSAGE_CHARS = 12000;
 const MAX_TOKENS = 4096;
-const MAX_TOOL_ROUNDS = 5;
+const MAX_TOOL_ROUNDS = 3;
+const DEADLINE_MS = 42000; // finish well inside the 60s function limit
 
 const TOOLS = [
   {
@@ -258,7 +259,7 @@ async function webSearch(query) {
           "Accept-Language": "en-US,en;q=0.9",
           Accept: "text/html,application/xhtml+xml",
         },
-        signal: timeoutSignal(9000),
+        signal: timeoutSignal(6000),
       });
       if (!res.ok) continue;
       const html = await res.text();
@@ -347,7 +348,7 @@ async function fetchUrl(rawUrl) {
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
           "Accept-Language": "en-US,en;q=0.9",
         },
-        signal: timeoutSignal(9000),
+        signal: timeoutSignal(6000),
       });
     } catch (e) {
       return "Could not open that page (network error or timeout).";
@@ -534,13 +535,13 @@ async function runRound(apiKey, model, messages, toolChoice, signal, onDelta) {
   };
 }
 
-async function runRoundWithFallback(apiKey, messages, toolChoice, signal, onDelta) {
+async function runRoundWithFallback(apiKey, messages, toolChoice, makeSignal, onDelta) {
   try {
-    return await runRound(apiKey, PRIMARY_MODEL, messages, toolChoice, signal, onDelta);
+    return await runRound(apiKey, PRIMARY_MODEL, messages, toolChoice, makeSignal(), onDelta);
   } catch (err) {
     if (err && err.name === "AbortError") throw err;
     if (err.status === 401 || err.status === 403) throw err;
-    return await runRound(apiKey, FALLBACK_MODEL, messages, toolChoice, signal, onDelta);
+    return await runRound(apiKey, FALLBACK_MODEL, messages, toolChoice, makeSignal(), onDelta);
   }
 }
 
@@ -630,18 +631,30 @@ module.exports = async function handler(req, res) {
 
   let sentAny = false;
   let lastToolResult = "";
+  const startedAt = Date.now();
   function onDelta(delta) {
     sentAny = true;
     sendEvent({ delta: delta });
   }
+  function roundSignal() {
+    const remaining = DEADLINE_MS - (Date.now() - startedAt);
+    const budget = Math.max(8000, Math.min(25000, remaining));
+    try {
+      return AbortSignal.any([controller.signal, AbortSignal.timeout(budget)]);
+    } catch (e) {
+      return controller.signal;
+    }
+  }
   try {
     for (let round = 0; round <= MAX_TOOL_ROUNDS; round++) {
-      const toolChoice = round === MAX_TOOL_ROUNDS ? "none" : "auto";
+      const remaining = DEADLINE_MS - (Date.now() - startedAt);
+      const toolChoice =
+        round === MAX_TOOL_ROUNDS || remaining < 15000 ? "none" : "auto";
       const result = await runRoundWithFallback(
         apiKey,
         working,
         toolChoice,
-        controller.signal,
+        roundSignal,
         onDelta
       );
 
@@ -663,7 +676,12 @@ module.exports = async function handler(req, res) {
         const t = result.toolCalls[i];
         const args = parseArgs(t.args);
         sendEvent({ status: toolStatus(t.name, args) });
-        const toolResult = await executeTool(t.name, args);
+        let toolResult;
+        if (Date.now() - startedAt > DEADLINE_MS - 15000) {
+          toolResult = "Skipped to stay within the time limit. Answer with what you already have.";
+        } else {
+          toolResult = await executeTool(t.name, args);
+        }
         lastToolResult = String(toolResult);
         working.push({
           role: "tool",
@@ -678,9 +696,9 @@ module.exports = async function handler(req, res) {
       // Try once more with tools disabled, then fall back to the raw
       // tool result so the user still gets an answer.
       try {
-        await runRoundWithFallback(apiKey, working, "none", controller.signal, onDelta);
+        await runRoundWithFallback(apiKey, working, "none", roundSignal, onDelta);
       } catch (e) {
-        if (e && e.name === "AbortError") throw e;
+        if (e && e.name === "AbortError" && controller.signal.aborted) throw e;
       }
     }
     if (!sentAny && lastToolResult) {
