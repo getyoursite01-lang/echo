@@ -93,7 +93,7 @@ function systemPrompt() {
     "You are Echo, a helpful AI assistant. Answer in the same language the user writes in.",
     "Today's date is " + today + " (UTC).",
     "Be natural and helpful: give complete answers without unnecessary padding. Use markdown formatting (headings, lists, tables, code blocks) when it makes the answer clearer.",
-    "You have tools: web_search, fetch_url, generate_image, and calculator. Use web_search whenever the answer depends on current or local information (news, prices, businesses, schedules, recent events, product details). After searching, use fetch_url to read the most relevant page when the snippets are not enough. When web_search returns results, base your answer on them and cite the sources with markdown links; never claim you cannot search in real time when the tool returned results. Use generate_image when the user asks for a picture, logo, or illustration, and include the returned image in your reply with markdown image syntax. Use calculator for arithmetic instead of computing in your head, and report the exact number the calculator returns.",
+    "You have tools: web_search, fetch_url, generate_image, and calculator. Use web_search whenever the answer depends on current or local information (news, prices, businesses, schedules, recent events, product details). Search with specific queries (business type, city, and words like price, menu, or hours). After searching, use fetch_url to read the most relevant result page when the snippets do not contain the answer (for example exact prices). When web_search returns results, base your answer on them and cite the sources with markdown links; never claim you cannot search in real time when the tool returned results. Use generate_image when the user asks for a picture, logo, or illustration, and include the returned image in your reply with markdown image syntax. Use calculator for arithmetic instead of computing in your head, and report the exact number the calculator returns.",
     "Write math in plain text (for example 1234 * 5678 = 6,999,652). Never use LaTeX notation such as \\(...\\), \\[...\\], or $...$.",
     "When the user asks for a website or web page, output one complete, self-contained HTML file in a single ```html code block, with all CSS and JavaScript inline. Always write the website itself (all visible text: headings, menus, buttons, labels, descriptions) in English, even when the request is in another language, unless the user explicitly asks for a different language. Your chat explanation around the code block stays in the user's language. Make every section visible on the page itself: navigation links should scroll to sections, and content must not be hidden behind tabs or accordions unless the user asks for that. Before the code block, write one short sentence saying what you made. After the code block, briefly note what the user can change (texts, prices, colors) and remind them they can press Publish under the code to get a public link, or Update site to refresh an already published page. In generated websites, use clearly marked placeholder contact details such as +1 (555) 000-0000 and 123 Main Street so the owner knows what to replace. If the user asks for real details (for example a real business), search the web for them first.",
     "When the user asks for other code, put it in a fenced code block with the language name, and add a brief explanation of how it works.",
@@ -216,13 +216,28 @@ function parseDdg(html) {
   return results;
 }
 
+function decodeBingUrl(href) {
+  try {
+    const u = new URL(href.replace(/&amp;/g, "&"));
+    const encoded = u.searchParams.get("u");
+    if (encoded && encoded.slice(0, 2) === "a1") {
+      const b64 = encoded.slice(2).replace(/-/g, "+").replace(/_/g, "/");
+      const decoded = Buffer.from(b64, "base64").toString("utf8");
+      if (/^https?:\/\//.test(decoded)) return decoded;
+    }
+    return u.toString();
+  } catch (e) {
+    return href;
+  }
+}
+
 function parseBing(html) {
   const results = [];
   const seen = new Set();
   const re = /<li class="b_algo"[\s\S]*?<h2[^>]*><a[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>[\s\S]*?<p[^>]*>([\s\S]*?)<\/p>/g;
   let m;
-  while ((m = re.exec(html)) !== null && results.length < 6) {
-    const url = m[1].replace(/&amp;/g, "&");
+  while ((m = re.exec(html)) !== null && results.length < 8) {
+    const url = decodeBingUrl(m[1]);
     const title = stripTags(m[2]);
     const snippet = stripTags(m[3]);
     if (title && /^https?:\/\//.test(url) && !seen.has(url)) {
@@ -266,15 +281,16 @@ async function webSearch(query) {
       const results = attempt.parse(html);
       if (results.length) {
         return (
-          "Web search results for \"" + query + "\" (base your answer on these and cite the sources with markdown links):\n\n" +
+          "Web search results for \"" + query + "\":\n\n" +
           results
             .map(function (r, i) {
               return (
-                i + 1 + ". " + r.title + "\n" + r.url + (r.snippet ? "\n" + r.snippet : "")
+                i + 1 + ". [" + r.title + "](" + r.url + ")" +
+                (r.snippet ? "\n   " + r.snippet : "")
               );
             })
             .join("\n\n")
-        ).slice(0, 3500);
+        ).slice(0, 2800);
       }
     } catch (e) {
       // Try the next search engine.
@@ -371,7 +387,7 @@ async function fetchUrl(rawUrl) {
     }
     const text = htmlToText(raw);
     if (!text) return "The page had no readable text.";
-    return ("Page: " + url.toString() + "\n\n" + text).slice(0, 9000);
+    return ("Page: " + url.toString() + "\n\n" + text).slice(0, 5000);
   }
   return "Too many redirects.";
 }
@@ -545,6 +561,68 @@ async function runRoundWithFallback(apiKey, messages, toolChoice, makeSignal, on
   }
 }
 
+// Non-streaming call, used after the first tool call: fully-formed tool
+// calls and final answers are more reliable this way with long tool results.
+async function callGroq(apiKey, model, messages, withTools, signal) {
+  const body = {
+    model: model,
+    messages: messages,
+    max_tokens: 2048,
+    temperature: 0.7,
+    reasoning_effort: "low",
+    stream: false,
+  };
+  if (withTools) {
+    body.tools = TOOLS;
+    body.tool_choice = "auto";
+  }
+  const res = await fetch(GROQ_URL, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Authorization: "Bearer " + apiKey,
+    },
+    body: JSON.stringify(body),
+    signal: signal,
+  });
+  if (!res.ok) {
+    const err = new Error("Groq request failed");
+    err.status = res.status;
+    throw err;
+  }
+  const data = await res.json();
+  const msg =
+    data && data.choices && data.choices[0] ? data.choices[0].message : null;
+  const toolCalls =
+    msg && Array.isArray(msg.tool_calls)
+      ? msg.tool_calls
+          .map(function (tc) {
+            return {
+              id: tc.id || "",
+              name: (tc.function && tc.function.name) || "",
+              args: (tc.function && tc.function.arguments) || "{}",
+            };
+          })
+          .filter(function (t) {
+            return t.name;
+          })
+      : [];
+  return {
+    content: msg && typeof msg.content === "string" ? msg.content : "",
+    toolCalls: toolCalls,
+  };
+}
+
+async function callGroqWithFallback(apiKey, messages, withTools, makeSignal) {
+  try {
+    return await callGroq(apiKey, PRIMARY_MODEL, messages, withTools, makeSignal());
+  } catch (err) {
+    if (err && err.name === "AbortError") throw err;
+    if (err.status === 401 || err.status === 403) throw err;
+    return await callGroq(apiKey, FALLBACK_MODEL, messages, withTools, makeSignal());
+  }
+}
+
 module.exports = async function handler(req, res) {
   setCors(req, res);
 
@@ -646,65 +724,88 @@ module.exports = async function handler(req, res) {
     }
   }
   try {
-    for (let round = 0; round <= MAX_TOOL_ROUNDS; round++) {
-      const remaining = DEADLINE_MS - (Date.now() - startedAt);
-      const toolChoice =
-        round === MAX_TOOL_ROUNDS || remaining < 15000 ? "none" : "auto";
-      const result = await runRoundWithFallback(
-        apiKey,
-        working,
-        toolChoice,
-        roundSignal,
-        onDelta
-      );
+    // Round 0 streams, so plain chat feels instant. If the model calls
+    // tools, switch to non-streaming rounds: fully-formed tool calls and
+    // final answers are more reliable with long tool results.
+    const first = await runRoundWithFallback(
+      apiKey,
+      working,
+      "auto",
+      roundSignal,
+      onDelta
+    );
 
-      if (!result.toolCalls.length) break;
-
-      working.push({
-        role: "assistant",
-        content: result.content || null,
-        tool_calls: result.toolCalls.map(function (t, i) {
-          return {
-            id: t.id || "call_" + round + "_" + i,
-            type: "function",
-            function: { name: t.name, arguments: t.args || "{}" },
-          };
-        }),
-      });
-
-      for (let i = 0; i < result.toolCalls.length; i++) {
-        const t = result.toolCalls[i];
-        const args = parseArgs(t.args);
-        sendEvent({ status: toolStatus(t.name, args) });
-        let toolResult;
-        if (Date.now() - startedAt > DEADLINE_MS - 15000) {
-          toolResult = "Skipped to stay within the time limit. Answer with what you already have.";
-        } else {
-          toolResult = await executeTool(t.name, args);
-        }
-        lastToolResult = String(toolResult);
+    if (first.toolCalls.length) {
+      async function runToolCalls(calls, roundTag) {
         working.push({
-          role: "tool",
-          tool_call_id: t.id || "call_" + round + "_" + i,
-          content: lastToolResult.slice(0, 9000),
+          role: "assistant",
+          content: null,
+          tool_calls: calls.map(function (t, i) {
+            return {
+              id: t.id || "call_" + roundTag + "_" + i,
+              type: "function",
+              function: { name: t.name, arguments: t.args || "{}" },
+            };
+          }),
         });
+        for (let i = 0; i < calls.length; i++) {
+          const t = calls[i];
+          const args = parseArgs(t.args);
+          sendEvent({ status: toolStatus(t.name, args) });
+          let toolResult;
+          if (Date.now() - startedAt > DEADLINE_MS - 15000) {
+            toolResult =
+              "Skipped to stay within the time limit. Answer with what you already have.";
+          } else {
+            toolResult = await executeTool(t.name, args);
+          }
+          lastToolResult = String(toolResult);
+          working.push({
+            role: "tool",
+            tool_call_id: t.id || "call_" + roundTag + "_" + i,
+            content: lastToolResult.slice(0, 6000),
+          });
+        }
+      }
+
+      await runToolCalls(first.toolCalls, "0");
+
+      let answer = "";
+      for (let round = 0; round < 3; round++) {
+        const remaining = DEADLINE_MS - (Date.now() - startedAt);
+        const withTools = remaining > 15000 && round < 2;
+        const res2 = await callGroqWithFallback(
+          apiKey,
+          working,
+          withTools,
+          roundSignal
+        );
+        if (res2.content) answer = res2.content;
+        if (!res2.toolCalls.length) break;
+        await runToolCalls(res2.toolCalls, "n" + round);
+      }
+
+      if (answer) {
+        sendEvent({ status: null });
+        // Send the finished answer in chunks so the client renders it
+        // progressively like a streamed reply.
+        let rest = answer;
+        while (rest.length > 0) {
+          let cut = Math.min(rest.length, 220);
+          if (cut < rest.length) {
+            const space = rest.lastIndexOf(" ", cut);
+            if (space > 60) cut = space + 1;
+          }
+          sendEvent({ delta: rest.slice(0, cut) });
+          rest = rest.slice(cut);
+        }
+        sentAny = true;
       }
     }
 
-    if (!sentAny) {
-      // The model produced no visible text (can happen after tool rounds).
-      // Try once more with tools disabled, then fall back to the raw
-      // tool result so the user still gets an answer.
-      try {
-        await runRoundWithFallback(apiKey, working, "none", roundSignal, onDelta);
-      } catch (e) {
-        if (e && e.name === "AbortError" && controller.signal.aborted) throw e;
-      }
-    }
     if (!sentAny && lastToolResult) {
       sendEvent({
-        delta:
-          "Here is what I found:\n\n" + lastToolResult.slice(0, 3000),
+        delta: "Here is what I found:\n\n" + lastToolResult.slice(0, 2000),
       });
       sentAny = true;
     }
