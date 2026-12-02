@@ -17,7 +17,7 @@ const FALLBACK_MODEL = "openai/gpt-oss-20b";
 
 const MAX_TOTAL_CHARS = 18000;
 const MAX_MESSAGE_CHARS = 12000;
-const MAX_TOKENS = 3072;
+const MAX_TOKENS = 4096;
 const MAX_TOOL_ROUNDS = 5;
 
 const TOOLS = [
@@ -473,6 +473,7 @@ async function runRound(apiKey, model, messages, toolChoice, signal, onDelta) {
       tool_choice: toolChoice,
       max_tokens: MAX_TOKENS,
       temperature: 0.7,
+      reasoning_effort: "low",
       stream: true,
     }),
     signal: signal,
@@ -628,6 +629,11 @@ module.exports = async function handler(req, res) {
   }
 
   let sentAny = false;
+  let lastToolResult = "";
+  function onDelta(delta) {
+    sentAny = true;
+    sendEvent({ delta: delta });
+  }
   try {
     for (let round = 0; round <= MAX_TOOL_ROUNDS; round++) {
       const toolChoice = round === MAX_TOOL_ROUNDS ? "none" : "auto";
@@ -636,10 +642,7 @@ module.exports = async function handler(req, res) {
         working,
         toolChoice,
         controller.signal,
-        function (delta) {
-          sentAny = true;
-          sendEvent({ delta: delta });
-        }
+        onDelta
       );
 
       if (!result.toolCalls.length) break;
@@ -661,14 +664,32 @@ module.exports = async function handler(req, res) {
         const args = parseArgs(t.args);
         sendEvent({ status: toolStatus(t.name, args) });
         const toolResult = await executeTool(t.name, args);
+        lastToolResult = String(toolResult);
         working.push({
           role: "tool",
           tool_call_id: t.id || "call_" + round + "_" + i,
-          content: String(toolResult).slice(0, 9000),
+          content: lastToolResult.slice(0, 9000),
         });
       }
     }
 
+    if (!sentAny) {
+      // The model produced no visible text (can happen after tool rounds).
+      // Try once more with tools disabled, then fall back to the raw
+      // tool result so the user still gets an answer.
+      try {
+        await runRoundWithFallback(apiKey, working, "none", controller.signal, onDelta);
+      } catch (e) {
+        if (e && e.name === "AbortError") throw e;
+      }
+    }
+    if (!sentAny && lastToolResult) {
+      sendEvent({
+        delta:
+          "Here is what I found:\n\n" + lastToolResult.slice(0, 3000),
+      });
+      sentAny = true;
+    }
     if (!sentAny) {
       sendEvent({ error: "empty" });
     }
