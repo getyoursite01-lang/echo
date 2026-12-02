@@ -1,55 +1,47 @@
-# Echo - бесплатный чат с ИИ
+# Echo
 
-Это отдельный сайт, чат как у Клода, только бесплатный. Заходят все: ты и другие люди. Мозг - Groq (Llama 3.3 70B), бесплатно, без карты. Сайт живёт на GitHub Pages, а ключ прячется в Cloudflare Worker. Кредиты Netlify не тратятся вообще, ноль.
+**A free AI chat website that anyone can open and use. No sign-up, no accounts.**
 
-## Что нужно сделать, по одному маленькому шагу
+👉 Try it: **https://echo-lilac-iota.vercel.app/**
+Mirror: https://getyoursite01-lang.github.io/echo/
 
-### Шаг 1. Бесплатный ключ Groq
-1. Открой console.groq.com и войди через Google (можно через getyoursite01@gmail.com).
-2. Слева открой раздел API Keys.
-3. Нажми Create API Key, дай любое имя, например echo, и нажми Create.
-4. Скопируй ключ и сохрани его где-нибудь, он показывается только один раз. Никому его не показывай и никуда в файлы не вставляй.
+Echo is a small Claude-style chat app with agent tools. It runs entirely on free tiers: a static page plus serverless functions, powered by free Groq models.
 
-### Шаг 2. Репозиторий на GitHub
-1. На GitHub нажми New repository.
-2. Название: echo, Public, остальное не трогай, нажми Create repository.
-3. Нажми Add file, потом Upload files.
-4. Перетащи туда 4 файла из этого архива: index.html, config.js, worker.js, README.md. Папки не нужны, все 4 файла лежат в корне.
-5. Нажми Commit changes.
+## What Echo can do
 
-### Шаг 3. Включи GitHub Pages
-1. В репозитории открой Settings, потом слева Pages.
-2. В Source выбери Deploy from a branch.
-3. Branch: main, папка: /(root), нажми Save.
-4. Подожди пару минут. Сайт будет тут: https://getyoursite01-lang.github.io/echo/
-5. Пока там будет только страница без работающего чата, это нормально, дальше подключаем мозг.
+- **Chat** in any language, with answers streaming in as they are written
+- **Search the web** and read pages, then answer with source links, so it can handle current prices, news, and local questions
+- **Build websites**: ask for a site and Echo writes one complete HTML file with inline CSS and JavaScript
+- **Publish websites**: press **Publish** under the code and get a real public link (`/p/<id>`). You can update or delete your published pages later; your published sites are listed in the sidebar
+- **Preview and download code**: preview generated pages in the chat, open them full-screen, copy code, or download any code block as a file
+- **Generate images** from a description, right in the chat
+- **Calculate** exactly instead of guessing arithmetic
+- **Keep multiple chats**: a sidebar with your conversations, saved in your browser. Chats and published-site keys never leave your device
 
-### Шаг 4. Cloudflare Worker
-1. Открой dash.cloudflare.com и зарегистрируйся бесплатно (почта, без карты).
-2. Слева открой Workers & Pages, нажми Create Worker.
-3. Нажми Deploy, потом Edit code.
-4. Сотри весь код в редакторе и вставь вместо него содержимое файла worker.js из этого архива. Нажми Deploy.
-5. Теперь добавь ключ: в Worker открой Settings, потом Variables, нажми Add variable.
-6. Имя переменной: GROQ_API_KEY, значение: твой ключ из шага 1. Обязательно выбери тип Secret (Encrypt), потом Save.
-7. Нажми Deploy ещё раз.
-8. Скопируй адрес Worker, он сверху, вида https://echo-что-то.workers.dev
+## How it works
 
-### Шаг 5. Подключи сайт к Worker
-1. На своём компьютере открой файл config.js из этого архива.
-2. Поменяй ОДНУ строку: вместо https://REPLACE-WITH-YOUR-WORKER-URL вставь адрес своего Worker из шага 4. Больше ничего не трогай.
-3. На GitHub в репозитории echo открой файл config.js, нажми карандаш (Edit), вставь туда этот же текст с новым адресом и нажми Commit changes.
-4. Подожди минуту-две, пока Pages обновится.
+- **Frontend**: one static `index.html` (plus `config.js`), served by GitHub Pages and Vercel. Chat history lives in the browser's localStorage.
+- **Backend**: Vercel serverless functions in `api/`:
+  - `api/chat.js` streams replies from Groq (primary model `openai/gpt-oss-120b`, fallback `openai/gpt-oss-20b`) and runs the agent tools: web search (DuckDuckGo), page reading, image generation (Pollinations), and a calculator.
+  - `api/publish.js` stores published pages in Vercel Blob. Each page gets a secret token; only its SHA-256 hash is stored, and updates/deletes require the token.
+  - `api/page.js` serves published pages at `/p/<id>` with a small "Made with Echo" badge.
+- **Secrets**: the Groq API key exists only as the `GROQ_API_KEY` environment variable in Vercel. It is never in this repo or in the browser.
 
-### Шаг 6. Готово
-Открой https://getyoursite01-lang.github.io/echo/ и напиши что-нибудь. Если ответ пришёл, всё работает.
+## Free-tier limits (shared by all visitors)
 
-## Если что-то не работает
-- Чат пишет, что он не подключён: проверь, что адрес Worker в config.js правильный и что ты сохранил config.js в репозитории.
-- Чат пишет, что лимит кончился: бесплатный лимит Groq на сегодня выбран, попробуй позже. Сайт сам переключается на запасную модель, но у неё тоже есть лимит.
-- Если адрес Worker поменяется, менять нужно только config.js, больше ничего.
+The Groq free plan allows about 1,000 requests and 200K tokens per day across all visitors combined, so at busy times Echo may ask you to try again later. Published pages are capped at 300 KB of HTML each.
 
-## Важно знать
-- Ноль кредитов Netlify, сайт не на Netlify, а на GitHub Pages, и там всё бесплатно.
-- Лимиты Groq бесплатно: главная модель Llama 3.3 70B - 1,000 сообщений в день на всех посетителей вместе, запасная модель Llama 3.1 8B - 14,400 сообщений в день.
-- Ключ Groq нельзя класть в файлы и нельзя никому показывать. Он живёт только в секретах Worker.
-- История чатов хранится только в браузере посетителя, без регистраций и без базы.
+## Run your own copy
+
+1. Fork this repo.
+2. Get a free Groq API key at https://console.groq.com (no credit card needed).
+3. Import the repo into Vercel (framework preset: Other).
+4. In Vercel project settings, add the environment variable `GROQ_API_KEY` with your key.
+5. For publishing, create a Blob store in the project's Storage tab and connect it to the project (this adds `BLOB_READ_WRITE_TOKEN` automatically).
+6. Point `config.js` at your deployment's `/api/chat` URL if you also serve the page from somewhere else (for example GitHub Pages).
+
+## Updates
+
+Edit the files in this repo; Vercel and GitHub Pages redeploy automatically.
+
+Built with Muse.

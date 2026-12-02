@@ -317,6 +317,27 @@
         padding: 1px 5px;
       }
       .msg-assistant .body a { color: var(--accent); }
+      .msg-assistant .body .md-img {
+        display: block;
+        max-width: 100%;
+        border-radius: 12px;
+        border: 1px solid var(--border);
+        margin: 4px 0 10px;
+      }
+      .status-line {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        color: var(--muted);
+        font-size: 14px;
+        padding: 4px 0 8px;
+      }
+      .status-line .dot {
+        width: 7px; height: 7px; border-radius: 50%;
+        background: var(--accent);
+        animation: blink 1.2s infinite ease-in-out;
+        flex: 0 0 auto;
+      }
       .table-wrap {
         overflow-x: auto;
         margin: 0 0 12px;
@@ -436,6 +457,37 @@
         font-weight: 500;
       }
       .code-btn:hover { background: var(--surface-soft); }
+      .code-btn.primary {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: var(--accent-ink);
+        font-weight: 600;
+      }
+      .code-btn.primary:hover { background: var(--accent-hover); }
+      .code-btn:disabled { opacity: 0.5; cursor: default; }
+      .published-row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+        margin: 0 0 12px;
+        padding: 10px 14px;
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        background: var(--surface);
+        font-size: 14px;
+      }
+      .published-row a { color: var(--accent); word-break: break-all; }
+      .sidebar h2 {
+        font-size: 12px;
+        font-weight: 600;
+        letter-spacing: 0.06em;
+        text-transform: uppercase;
+        color: var(--muted);
+        margin: 8px 4px 0;
+      }
+      .pub-list { display: flex; flex-direction: column; gap: 4px; }
+      .pub-empty { color: var(--muted); font-size: 13px; margin: 0 4px; }
       .code-block pre {
         margin: 0;
         padding: 12px 14px;
@@ -582,7 +634,9 @@
           New chat
         </button>
         <div class="chat-list" id="chatList"></div>
-        <p class="sidebar-note">Chats are saved only in this browser.</p>
+        <h2>Published sites</h2>
+        <div class="pub-list" id="pubList"></div>
+        <p class="sidebar-note">Chats and published sites are saved only in this browser.</p>
       </aside>
       <button type="button" class="backdrop" id="backdrop" aria-label="Close chat list"></button>
 
@@ -812,6 +866,7 @@
         function inlineFormat(escaped) {
           return escaped
             .replace(/`([^`]+)`/g, "<code>$1</code>")
+            .replace(/!\[([^\]]*)\]\((https?:[^)\s]+)\)/g, '<img class="md-img" src="$2" alt="$1" loading="lazy">')
             .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
             .replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>")
             .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
@@ -873,23 +928,36 @@
               var codeText = code.join("\n");
               var htmlCode = isHtmlCode(lang, codeText);
               var blockId = "hb" + (htmlBlockCounter++);
-              htmlBlocks[blockId] = codeText;
+              htmlBlocks[blockId] = { code: codeText, lang: lang };
               html += '<div class="code-block" data-block-wrap="' + blockId + '">';
               if (!streaming) {
                 html += '<div class="code-head"><span class="code-lang">' + escapeHtml(lang || (htmlCode ? "html" : "code")) + "</span>"
                   + '<div class="code-head-actions">';
                 if (htmlCode) {
-                  html += '<button type="button" class="code-btn" data-action="preview" data-block="' + blockId + '">Preview</button>'
-                    + '<button type="button" class="code-btn" data-action="open" data-block="' + blockId + '">Open</button>'
-                    + '<button type="button" class="code-btn" data-action="download" data-block="' + blockId + '">Download .html</button>';
+                  html += '<button type="button" class="code-btn primary" data-action="publish" data-block="' + blockId + '">Publish</button>'
+                    + '<button type="button" class="code-btn" data-action="preview" data-block="' + blockId + '">Preview</button>'
+                    + '<button type="button" class="code-btn" data-action="open" data-block="' + blockId + '">Open</button>';
                 }
-                html += '<button type="button" class="code-btn" data-action="copy" data-block="' + blockId + '">Copy</button>';
+                html += '<button type="button" class="code-btn" data-action="copy" data-block="' + blockId + '">Copy</button>'
+                  + '<button type="button" class="code-btn" data-action="download" data-block="' + blockId + '">Download</button>';
                 if (code.length > 25) {
                   html += '<button type="button" class="code-btn" data-action="expand" data-block="' + blockId + '">Show all</button>';
                 }
                 html += "</div></div>";
               }
               html += "<pre><code>" + escapeHtml(codeText) + "</code></pre></div>";
+              if (!streaming && htmlCode) {
+                var pub = findPublished(codeText);
+                if (pub) {
+                  html += '<div class="published-row" data-published="' + pub.id + '">'
+                    + "<span>Published:</span>"
+                    + '<a href="' + escapeHtml(pub.url) + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(pub.url) + "</a>"
+                    + '<button type="button" class="code-btn" data-action="copy-link" data-block="' + blockId + '">Copy link</button>'
+                    + '<button type="button" class="code-btn" data-action="update-published" data-block="' + blockId + '">Update</button>'
+                    + '<button type="button" class="code-btn" data-action="delete-published" data-block="' + blockId + '">Delete</button>'
+                    + "</div>";
+                }
+              }
               continue;
             }
             if (line.indexOf("|") !== -1 && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
@@ -1013,7 +1081,14 @@
 
         function addTyping() {
           var parts = addAssistantRow();
-          parts.body.innerHTML = '<span class="typing" role="status" aria-label="Thinking"><span></span><span></span><span></span></span>';
+          parts.body.innerHTML =
+            '<div class="status-line" hidden><span class="dot"></span><span class="status-text"></span></div>' +
+            '<span class="typing" role="status" aria-label="Thinking"><span></span><span></span><span></span></span>' +
+            '<div class="stream-content"></div>';
+          parts.statusEl = parts.body.querySelector(".status-line");
+          parts.statusText = parts.body.querySelector(".status-text");
+          parts.typingEl = parts.body.querySelector(".typing");
+          parts.contentEl = parts.body.querySelector(".stream-content");
           return parts;
         }
 
@@ -1096,31 +1171,208 @@
           }
         }
 
-        function downloadCode(code) {
-          var blob = new Blob([code], { type: "text/html;charset=utf-8" });
+        function downloadCode(code, filename) {
+          var blob = new Blob([code], { type: "text/plain;charset=utf-8" });
           var url = URL.createObjectURL(blob);
           var a = document.createElement("a");
           a.href = url;
-          a.download = "echo-page.html";
+          a.download = filename || "echo-page.html";
           document.body.appendChild(a);
           a.click();
           document.body.removeChild(a);
           setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
         }
 
+        var EXTENSIONS = {
+          html: "html", htm: "html", python: "py", py: "py", javascript: "js", js: "js",
+          typescript: "ts", ts: "ts", css: "css", json: "json", bash: "sh", shell: "sh", sh: "sh",
+          text: "txt", txt: "txt", markdown: "md", md: "md", java: "java", c: "c", cpp: "cpp",
+          csharp: "cs", cs: "cs", php: "php", ruby: "rb", rb: "rb", go: "go", rust: "rs", rs: "rs",
+          sql: "sql", xml: "xml", yaml: "yml", yml: "yml", swift: "swift", kotlin: "kt"
+        };
+
+        function codeFilename(block) {
+          var ext = EXTENSIONS[block.lang] || (isHtmlCode(block.lang, block.code) ? "html" : "txt");
+          return ext === "html" ? "echo-page.html" : "echo-code." + ext;
+        }
+
+        /* ---------- publishing ---------- */
+        var PUBLISHED_KEY = "echo-published-v1";
+        var published = []; // [{id, token, url, codeHash, title}]
+
+        function loadPublished() {
+          try {
+            var raw = window.localStorage.getItem(PUBLISHED_KEY);
+            if (raw) {
+              var parsed = JSON.parse(raw);
+              if (Array.isArray(parsed)) published = parsed;
+            }
+          } catch (e) {}
+        }
+
+        function savePublished() {
+          try {
+            window.localStorage.setItem(PUBLISHED_KEY, JSON.stringify(published));
+          } catch (e) {}
+        }
+
+        function codeHash(text) {
+          var h = 5381;
+          for (var i = 0; i < text.length; i++) {
+            h = ((h << 5) + h + text.charCodeAt(i)) | 0;
+          }
+          return "h" + (h >>> 0).toString(36) + "_" + text.length;
+        }
+
+        function findPublished(codeText) {
+          var hash = codeHash(codeText);
+          for (var i = 0; i < published.length; i++) {
+            if (published[i].codeHash === hash) return published[i];
+          }
+          return null;
+        }
+
+        function publishEndpoint() {
+          try {
+            return new URL(ENDPOINT).origin + "/api/publish";
+          } catch (e) {
+            return "";
+          }
+        }
+
+        function pageTitle(codeText) {
+          var m = codeText.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+          return m ? m[1].replace(/\s+/g, " ").trim().slice(0, 80) : "Published page";
+        }
+
+        function renderPubList() {
+          var list = document.getElementById("pubList");
+          list.innerHTML = "";
+          if (!published.length) {
+            var empty = document.createElement("p");
+            empty.className = "pub-empty";
+            empty.textContent = "Nothing published yet. Ask Echo for a website, then press Publish.";
+            list.appendChild(empty);
+            return;
+          }
+          published.forEach(function (entry) {
+            var item = document.createElement("div");
+            item.className = "chat-item";
+            var link = document.createElement("a");
+            link.className = "chat-title";
+            link.href = entry.url;
+            link.target = "_blank";
+            link.rel = "noopener noreferrer";
+            link.textContent = entry.title || entry.url;
+            link.style.color = "inherit";
+            link.style.textDecoration = "none";
+            item.appendChild(link);
+            var del = document.createElement("button");
+            del.type = "button";
+            del.className = "chat-delete";
+            del.setAttribute("aria-label", "Delete published site");
+            del.textContent = "×";
+            del.addEventListener("click", function () { deletePublished(entry, null); });
+            item.appendChild(del);
+            list.appendChild(item);
+          });
+        }
+
+        function publishRequest(method, payload) {
+          return fetch(publishEndpoint(), {
+            method: method,
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload)
+          }).then(function (res) {
+            return res.json().catch(function () { return {}; }).then(function (data) {
+              if (!res.ok) throw new Error(data.error || "Publishing failed.");
+              return data;
+            });
+          });
+        }
+
+        function publishCode(btn, block) {
+          var old = btn.textContent;
+          btn.disabled = true;
+          btn.textContent = "Publishing…";
+          publishRequest("POST", { html: block.code, title: pageTitle(block.code) })
+            .then(function (data) {
+              published.unshift({
+                id: data.id,
+                token: data.token,
+                url: data.url,
+                codeHash: codeHash(block.code),
+                title: pageTitle(block.code)
+              });
+              savePublished();
+              renderPubList();
+              renderAll();
+            })
+            .catch(function (err) {
+              btn.disabled = false;
+              btn.textContent = old;
+              addNotice(err.message || "Publishing failed. Please try again.", null);
+              scrollToBottom();
+            });
+        }
+
+        function updatePublished(btn, block) {
+          var entry = findPublished(block.code);
+          if (!entry) return;
+          var old = btn.textContent;
+          btn.disabled = true;
+          btn.textContent = "Updating…";
+          publishRequest("POST", { html: block.code, id: entry.id, token: entry.token, title: pageTitle(block.code) })
+            .then(function () {
+              entry.codeHash = codeHash(block.code);
+              entry.title = pageTitle(block.code);
+              savePublished();
+              renderPubList();
+              btn.disabled = false;
+              btn.textContent = "Updated";
+              setTimeout(function () { btn.textContent = old; }, 1500);
+            })
+            .catch(function (err) {
+              btn.disabled = false;
+              btn.textContent = old;
+              addNotice(err.message || "Update failed. Please try again.", null);
+              scrollToBottom();
+            });
+        }
+
+        function deletePublished(entry, btn) {
+          if (btn) { btn.disabled = true; btn.textContent = "Deleting…"; }
+          publishRequest("DELETE", { id: entry.id, token: entry.token })
+            .catch(function () {})
+            .then(function () {
+              published = published.filter(function (p) { return p.id !== entry.id; });
+              savePublished();
+              renderPubList();
+              renderAll();
+            });
+        }
+
         thread.addEventListener("click", function (e) {
           var btn = e.target && e.target.closest ? e.target.closest("[data-action]") : null;
           if (!btn || !thread.contains(btn)) return;
-          var code = htmlBlocks[btn.getAttribute("data-block")];
-          if (typeof code !== "string") return;
+          var block = htmlBlocks[btn.getAttribute("data-block")];
+          if (!block || typeof block.code !== "string") return;
           var action = btn.getAttribute("data-action");
-          if (action === "preview") togglePreview(btn, code);
-          else if (action === "open") openCode(code);
-          else if (action === "copy") copyText(btn, code);
-          else if (action === "download") downloadCode(code);
-          else if (action === "expand") {
-            var block = btn.closest(".code-block");
-            var expanded = block.classList.toggle("expanded");
+          if (action === "preview") togglePreview(btn, block.code);
+          else if (action === "open") openCode(block.code);
+          else if (action === "copy") copyText(btn, block.code);
+          else if (action === "download") downloadCode(block.code, codeFilename(block));
+          else if (action === "publish") publishCode(btn, block);
+          else if (action === "update-published") updatePublished(btn, block);
+          else if (action === "delete-published") {
+            var entry = findPublished(block.code);
+            if (entry) deletePublished(entry, btn);
+          } else if (action === "copy-link") {
+            var pub = findPublished(block.code);
+            if (pub) copyText(btn, pub.url);
+          } else if (action === "expand") {
+            var blockEl = btn.closest(".code-block");
+            var expanded = blockEl.classList.toggle("expanded");
             btn.textContent = expanded ? "Show less" : "Show all";
           }
         });
@@ -1252,9 +1504,22 @@
             renderQueued = true;
             requestAnimationFrame(function () {
               renderQueued = false;
-              renderRichText(parts.body, fullText, true);
+              if (parts.typingEl) parts.typingEl.remove();
+              renderRichText(parts.contentEl, fullText, true);
               scrollToBottom();
             });
+          }
+
+          function setStatus(text) {
+            if (!parts.statusEl) return;
+            if (text) {
+              parts.statusText.textContent = text;
+              parts.statusEl.hidden = false;
+              if (parts.typingEl) parts.typingEl.remove();
+            } else {
+              parts.statusEl.hidden = true;
+            }
+            scrollToBottom();
           }
 
           function finishWithError(message) {
@@ -1322,8 +1587,13 @@
                     try {
                       var parsed = JSON.parse(data);
                       if (typeof parsed.delta === "string" && parsed.delta) {
+                        setStatus(null);
                         fullText += parsed.delta;
                         queueRender();
+                      } else if (typeof parsed.status === "string") {
+                        setStatus(parsed.status);
+                      } else if (parsed.status === null) {
+                        setStatus(null);
                       } else if (parsed.error) {
                         streamError = parsed.error;
                       }
@@ -1427,7 +1697,9 @@
 
         /* ---------- init ---------- */
         loadChats();
+        loadPublished();
         renderChatList();
+        renderPubList();
         renderAll();
         autoResize();
         updateSendBtn();
