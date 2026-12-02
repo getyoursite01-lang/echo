@@ -175,6 +175,56 @@ function stripTags(html) {
     .trim();
 }
 
+// Remove control characters and lone surrogates from scraped text; some
+// API validators reject requests containing them.
+function cleanText(s) {
+  return String(s)
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, " ")
+    .replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])/g, "")
+    .replace(/(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "");
+}
+
+function repairArgs(raw) {
+  const s = String(raw || "{}");
+  try {
+    JSON.parse(s);
+    return s;
+  } catch (e) {}
+  const start = s.indexOf("{");
+  if (start === -1) return "{}";
+  let depth = 0;
+  let inStr = false;
+  let esc = false;
+  for (let i = start; i < s.length; i++) {
+    const c = s[i];
+    if (esc) {
+      esc = false;
+      continue;
+    }
+    if (c === "\\") {
+      esc = true;
+      continue;
+    }
+    if (c === '"') inStr = !inStr;
+    if (!inStr) {
+      if (c === "{") depth++;
+      else if (c === "}") {
+        depth--;
+        if (depth === 0) {
+          const cand = s.slice(start, i + 1);
+          try {
+            JSON.parse(cand);
+            return cand;
+          } catch (e2) {
+            return "{}";
+          }
+        }
+      }
+    }
+  }
+  return "{}";
+}
+
 function decodeDdgUrl(href) {
   try {
     const u = new URL(href, "https://duckduckgo.com");
@@ -248,48 +298,95 @@ function parseBing(html) {
   return results;
 }
 
+function parseBrave(html) {
+  const results = [];
+  const seen = new Set();
+  const re = /<a[^>]+href="(https?:[^"]+)"[^>]*>([\s\S]*?)<\/a>[\s\S]{0,600}?<div class="snippet-description[^"]*">([\s\S]*?)<\/div>/g;
+  let m;
+  while ((m = re.exec(html)) !== null && results.length < 8) {
+    const url = m[1].replace(/&amp;/g, "&");
+    if (url.indexOf("brave.com") !== -1) continue;
+    const title = stripTags(m[2]);
+    const snippet = stripTags(m[3]);
+    if (title && !seen.has(url)) {
+      seen.add(url);
+      results.push({ title: title, url: url, snippet: snippet });
+    }
+  }
+  return results;
+}
+
 const SEARCH_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
+
+function isSpamResult(url) {
+  return (
+    url.indexOf("tiktok.com/discover") !== -1 ||
+    url.indexOf("pinterest.") !== -1
+  );
+}
 
 async function webSearch(query) {
   const attempts = [
     {
-      url: "https://html.duckduckgo.com/html/?q=" + encodeURIComponent(query),
+      url: "https://html.duckduckgo.com/html/",
+      method: "POST",
+      body: "q=" + encodeURIComponent(query) + "&kl=us-en",
       parse: parseDdg,
     },
     {
-      url: "https://www.bing.com/search?q=" + encodeURIComponent(query) + "&setlang=en",
+      url:
+        "https://search.brave.com/search?q=" +
+        encodeURIComponent(query) +
+        "&source=web&country=us",
+      parse: parseBrave,
+    },
+    {
+      url:
+        "https://www.bing.com/search?q=" +
+        encodeURIComponent(query) +
+        "&mkt=en-US&cc=US&setlang=en-US",
       parse: parseBing,
     },
     {
-      url: "https://lite.duckduckgo.com/lite/?q=" + encodeURIComponent(query),
+      url: "https://html.duckduckgo.com/html/?q=" + encodeURIComponent(query),
       parse: parseDdg,
     },
   ];
   for (const attempt of attempts) {
     try {
-      const res = await fetch(attempt.url, {
+      const options = {
         headers: {
           "User-Agent": SEARCH_UA,
           "Accept-Language": "en-US,en;q=0.9",
           Accept: "text/html,application/xhtml+xml",
         },
         signal: timeoutSignal(6000),
-      });
+      };
+      if (attempt.method === "POST") {
+        options.method = "POST";
+        options.headers["Content-Type"] = "application/x-www-form-urlencoded";
+        options.body = attempt.body;
+      }
+      const res = await fetch(attempt.url, options);
       if (!res.ok) continue;
       const html = await res.text();
-      const results = attempt.parse(html);
+      const results = attempt
+        .parse(html)
+        .filter(function (r) {
+          return !isSpamResult(r.url);
+        });
       if (results.length) {
-        return (
+        return cleanText(
           "Web search results for \"" + query + "\":\n\n" +
-          results
-            .map(function (r, i) {
-              return (
-                i + 1 + ". [" + r.title + "](" + r.url + ")" +
-                (r.snippet ? "\n   " + r.snippet : "")
-              );
-            })
-            .join("\n\n")
+            results
+              .map(function (r, i) {
+                return (
+                  i + 1 + ". [" + r.title + "](" + r.url + ")" +
+                  (r.snippet ? "\n   " + r.snippet : "")
+                );
+              })
+              .join("\n\n")
         ).slice(0, 2800);
       }
     } catch (e) {
@@ -387,7 +484,7 @@ async function fetchUrl(rawUrl) {
     }
     const text = htmlToText(raw);
     if (!text) return "The page had no readable text.";
-    return ("Page: " + url.toString() + "\n\n" + text).slice(0, 5000);
+    return cleanText("Page: " + url.toString() + "\n\n" + text).slice(0, 5000);
   }
   return "Too many redirects.";
 }
@@ -467,7 +564,7 @@ async function executeTool(name, args) {
 
 function parseArgs(raw) {
   try {
-    const parsed = JSON.parse(raw || "{}");
+    const parsed = JSON.parse(repairArgs(raw));
     return parsed && typeof parsed === "object" ? parsed : {};
   } catch (e) {
     return {};
@@ -496,6 +593,11 @@ async function runRound(apiKey, model, messages, toolChoice, signal, onDelta) {
     signal: signal,
   });
   if (!res.ok) {
+    let detail = "";
+    try {
+      detail = (await res.text()).slice(0, 300);
+    } catch (e) {}
+    console.error("[echo] groq stream " + res.status + " " + detail);
     const err = new Error("Groq request failed");
     err.status = res.status;
     throw err;
@@ -586,6 +688,11 @@ async function callGroq(apiKey, model, messages, withTools, signal) {
     signal: signal,
   });
   if (!res.ok) {
+    let detail = "";
+    try {
+      detail = (await res.text()).slice(0, 300);
+    } catch (e) {}
+    console.error("[echo] groq call " + res.status + " " + detail);
     const err = new Error("Groq request failed");
     err.status = res.status;
     throw err;
@@ -744,7 +851,7 @@ module.exports = async function handler(req, res) {
             return {
               id: t.id || "call_" + roundTag + "_" + i,
               type: "function",
-              function: { name: t.name, arguments: t.args || "{}" },
+              function: { name: t.name, arguments: repairArgs(t.args) },
             };
           }),
         });
@@ -759,7 +866,7 @@ module.exports = async function handler(req, res) {
           } else {
             toolResult = await executeTool(t.name, args);
           }
-          lastToolResult = String(toolResult);
+          lastToolResult = cleanText(String(toolResult));
           working.push({
             role: "tool",
             tool_call_id: t.id || "call_" + roundTag + "_" + i,
