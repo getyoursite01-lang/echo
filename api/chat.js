@@ -1,24 +1,102 @@
 // Echo chat API (Vercel serverless function).
 // The Groq API key lives only in the GROQ_API_KEY environment variable
 // in Vercel project settings. Never put the key in this file.
+//
+// Echo is a small agent: it can search the web, read pages, generate
+// images, and calculate, using Groq tool calling. Replies stream to
+// the browser as SSE events:
+//   data: {"status":"Searching the web..."}
+//   data: {"delta":"..."}
+//   data: [DONE]
 
 const GROQ_URL = "https://api.groq.com/openai/v1/chat/completions";
 // Groq retired the Llama 3.x chat models for free accounts in Aug 2026.
 // Current free production chat models on Groq:
 const PRIMARY_MODEL = "openai/gpt-oss-120b";
 const FALLBACK_MODEL = "openai/gpt-oss-20b";
-const SYSTEM_PROMPT = [
-  "You are Echo, a helpful AI assistant. Answer in the same language the user writes in.",
-  "Be natural and helpful: give complete answers without unnecessary padding. Use markdown formatting (headings, lists, tables, code blocks) when it makes the answer clearer.",
-  "When the user asks for a website or web page, output one complete, self-contained HTML file in a single ```html code block, with all CSS and JavaScript inline. Before the code block, write one short sentence saying what you made. After the code block, briefly note what the user can change (texts, prices, colors). In generated websites, use clearly marked placeholder contact details such as +1 (555) 000-0000 and 123 Main Street so the owner knows what to replace.",
-  "When the user asks for other code, put it in a fenced code block with the language name, and add a brief explanation of how it works.",
-].join("\n\n");
 
-// Groq free plan allows 8,000 tokens per minute (input + output).
-// Keep the history we send lean so long conversations keep working.
 const MAX_TOTAL_CHARS = 18000;
 const MAX_MESSAGE_CHARS = 12000;
 const MAX_TOKENS = 3072;
+const MAX_TOOL_ROUNDS = 5;
+
+const TOOLS = [
+  {
+    type: "function",
+    function: {
+      name: "web_search",
+      description:
+        "Search the web for current information. Use for news, prices, local businesses, schedules, recent events, or anything that may have changed. Returns titles, URLs, and snippets.",
+      parameters: {
+        type: "object",
+        properties: {
+          query: { type: "string", description: "The search query" },
+        },
+        required: ["query"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "fetch_url",
+      description:
+        "Open a web page and read its text. Use to read a specific page found via web_search or given by the user.",
+      parameters: {
+        type: "object",
+        properties: {
+          url: { type: "string", description: "The full URL to open" },
+        },
+        required: ["url"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "generate_image",
+      description:
+        "Generate an image from a text description. Returns an image URL. Include the URL in your reply as markdown image syntax ![description](url).",
+      parameters: {
+        type: "object",
+        properties: {
+          prompt: {
+            type: "string",
+            description: "Detailed description of the image, in English",
+          },
+        },
+        required: ["prompt"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "calculator",
+      description:
+        "Calculate a math expression exactly. Supports + - * / % ^ parentheses and sqrt, sin, cos, tan, log, ln, abs, round, floor, ceil, min, max, pi, e.",
+      parameters: {
+        type: "object",
+        properties: {
+          expression: { type: "string", description: "The math expression" },
+        },
+        required: ["expression"],
+      },
+    },
+  },
+];
+
+function systemPrompt() {
+  const today = new Date().toISOString().slice(0, 10);
+  return [
+    "You are Echo, a helpful AI assistant. Answer in the same language the user writes in.",
+    "Today's date is " + today + " (UTC).",
+    "Be natural and helpful: give complete answers without unnecessary padding. Use markdown formatting (headings, lists, tables, code blocks) when it makes the answer clearer.",
+    "You have tools: web_search, fetch_url, generate_image, and calculator. Use web_search whenever the answer depends on current or local information (news, prices, businesses, schedules, recent events, product details). After searching, use fetch_url to read the most relevant page when the snippets are not enough. When you use web sources, cite them with markdown links. Use generate_image when the user asks for a picture, logo, or illustration, and include the returned image in your reply with markdown image syntax. Use calculator for arithmetic instead of computing in your head.",
+    "When the user asks for a website or web page, output one complete, self-contained HTML file in a single ```html code block, with all CSS and JavaScript inline. Before the code block, write one short sentence saying what you made. After the code block, briefly note what the user can change (texts, prices, colors) and remind them they can press Publish under the code to get a public link. In generated websites, use clearly marked placeholder contact details such as +1 (555) 000-0000 and 123 Main Street so the owner knows what to replace. If the user asks for real details (for example a real business), search the web for them first.",
+    "When the user asks for other code, put it in a fenced code block with the language name, and add a brief explanation of how it works.",
+  ].join("\n\n");
+}
 
 function isAllowedOrigin(origin) {
   if (!origin) return false;
@@ -72,7 +150,279 @@ function budgetMessages(messages) {
   return picked;
 }
 
-async function openGroqStream(apiKey, model, messages, signal) {
+function timeoutSignal(ms) {
+  const controller = new AbortController();
+  setTimeout(function () {
+    try {
+      controller.abort();
+    } catch (e) {}
+  }, ms);
+  return controller.signal;
+}
+
+function stripTags(html) {
+  return html
+    .replace(/<[^>]*>/g, " ")
+    .replace(/&amp;/g, "&")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#0?39;|&apos;/g, "'")
+    .replace(/&nbsp;/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function decodeDdgUrl(href) {
+  try {
+    const u = new URL(href, "https://duckduckgo.com");
+    const uddg = u.searchParams.get("uddg");
+    if (uddg) return uddg;
+    return u.toString();
+  } catch (e) {
+    return href;
+  }
+}
+
+function parseDdg(html) {
+  const results = [];
+  const seen = new Set();
+  // Main HTML endpoint: result__a links with result__snippet nearby.
+  const mainRe = /<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>([\s\S]*?)(?=<a[^>]+class="result__a"|$)/g;
+  let m;
+  while ((m = mainRe.exec(html)) !== null && results.length < 6) {
+    const url = decodeDdgUrl(m[1]);
+    const title = stripTags(m[2]);
+    const snipMatch = m[3].match(/class="result__snippet"[^>]*>([\s\S]*?)<\/a>/) || m[3].match(/class="result__snippet"[^>]*>([\s\S]*?)<\/td>/);
+    const snippet = snipMatch ? stripTags(snipMatch[1]) : "";
+    if (title && url && !seen.has(url)) {
+      seen.add(url);
+      results.push({ title: title, url: url, snippet: snippet });
+    }
+  }
+  if (results.length) return results;
+  // Lite endpoint: plain links with uddg= redirects.
+  const liteRe = /<a[^>]+href="([^"]*uddg=[^"]+)"[^>]*>([\s\S]*?)<\/a>/g;
+  while ((m = liteRe.exec(html)) !== null && results.length < 6) {
+    const url = decodeDdgUrl(m[1]);
+    const title = stripTags(m[2]);
+    if (title && url && !seen.has(url)) {
+      seen.add(url);
+      results.push({ title: title, url: url, snippet: "" });
+    }
+  }
+  return results;
+}
+
+async function webSearch(query) {
+  const endpoints = [
+    "https://html.duckduckgo.com/html/?q=" + encodeURIComponent(query),
+    "https://lite.duckduckgo.com/lite/?q=" + encodeURIComponent(query),
+  ];
+  for (const endpoint of endpoints) {
+    try {
+      const res = await fetch(endpoint, {
+        headers: {
+          "User-Agent":
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+          "Accept-Language": "en-US,en;q=0.9",
+        },
+        signal: timeoutSignal(9000),
+      });
+      if (!res.ok) continue;
+      const html = await res.text();
+      const results = parseDdg(html);
+      if (results.length) {
+        return results
+          .map(function (r, i) {
+            return (
+              i + 1 + ". " + r.title + "\n" + r.url + (r.snippet ? "\n" + r.snippet : "")
+            );
+          })
+          .join("\n\n")
+          .slice(0, 3500);
+      }
+    } catch (e) {
+      // Try the next endpoint.
+    }
+  }
+  return "Search is unavailable right now. Answer from your knowledge and mention that you could not search the web.";
+}
+
+function isBlockedHost(host) {
+  host = String(host || "").toLowerCase();
+  if (!host) return true;
+  if (host === "localhost" || host.endsWith(".local") || host.endsWith(".internal")) return true;
+  if (host.charAt(0) === "[") return true;
+  const m = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (m) {
+    const a = Number(m[1]);
+    const b = Number(m[2]);
+    if (a === 10 || a === 127 || a === 0) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 169 && b === 254) return true;
+  }
+  return false;
+}
+
+function htmlToText(html) {
+  let text = html
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<noscript[\s\S]*?<\/noscript>/gi, " ")
+    .replace(/<svg[\s\S]*?<\/svg>/gi, " ")
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/(p|div|li|h[1-6]|tr|section|article|header|footer)>/gi, "\n");
+  text = stripTags(text);
+  return text.replace(/\n{3,}/g, "\n\n").trim();
+}
+
+async function readCapped(res, cap) {
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let out = "";
+  while (out.length < cap) {
+    const chunk = await reader.read();
+    if (chunk.done) break;
+    out += decoder.decode(chunk.value, { stream: true });
+  }
+  try {
+    await reader.cancel();
+  } catch (e) {}
+  return out;
+}
+
+async function fetchUrl(rawUrl) {
+  let url;
+  try {
+    url = new URL(String(rawUrl || ""));
+  } catch (e) {
+    return "Invalid URL.";
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    return "Only http and https URLs can be opened.";
+  }
+  for (let hop = 0; hop < 4; hop++) {
+    if (isBlockedHost(url.hostname)) return "That address cannot be opened.";
+    let res;
+    try {
+      res = await fetch(url.toString(), {
+        redirect: "manual",
+        headers: {
+          "User-Agent":
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+          "Accept-Language": "en-US,en;q=0.9",
+        },
+        signal: timeoutSignal(9000),
+      });
+    } catch (e) {
+      return "Could not open that page (network error or timeout).";
+    }
+    if ([301, 302, 303, 307, 308].indexOf(res.status) !== -1) {
+      const loc = res.headers.get("location");
+      if (!loc) return "The page redirected without a destination.";
+      try {
+        url = new URL(loc, url);
+      } catch (e) {
+        return "The page redirected to an invalid address.";
+      }
+      continue;
+    }
+    if (!res.ok) return "The page returned status " + res.status + ".";
+    const contentType = res.headers.get("content-type") || "";
+    const raw = await readCapped(res, 1500000);
+    if (contentType.indexOf("application/json") !== -1) {
+      return raw.slice(0, 8000);
+    }
+    const text = htmlToText(raw);
+    if (!text) return "The page had no readable text.";
+    return ("Page: " + url.toString() + "\n\n" + text).slice(0, 9000);
+  }
+  return "Too many redirects.";
+}
+
+function generateImage(prompt) {
+  const clean = String(prompt || "").trim().slice(0, 500);
+  if (!clean) return "No image description was given.";
+  const seed = Math.floor(Math.random() * 1000000);
+  const url =
+    "https://image.pollinations.ai/prompt/" +
+    encodeURIComponent(clean) +
+    "?width=1024&height=1024&seed=" + seed + "&nologo=true";
+  return (
+    "Image URL: " + url + "\n" +
+    "Include the image in your reply exactly as markdown: ![Generated image](" + url + ")"
+  );
+}
+
+function calculate(expression) {
+  const cleaned = String(expression || "")
+    .replace(/\^/g, "**")
+    .replace(/,/g, ".");
+  const withoutNames = cleaned.replace(
+    /\b(sqrt|sin|cos|tan|asin|acos|atan|log|ln|abs|round|floor|ceil|min|max|pi|e)\b/g,
+    ""
+  );
+  if (!/^[0-9+\-*/().%\s*]*$/.test(withoutNames) || !cleaned.trim()) {
+    return "The expression contains unsupported characters.";
+  }
+  try {
+    const fn = new Function(
+      "sqrt", "sin", "cos", "tan", "asin", "acos", "atan", "log", "ln",
+      "abs", "round", "floor", "ceil", "min", "max", "pi", "e",
+      "return (" + cleaned + ");"
+    );
+    const value = fn(
+      Math.sqrt, Math.sin, Math.cos, Math.tan, Math.asin, Math.acos, Math.atan,
+      Math.log10, Math.log, Math.abs, Math.round, Math.floor, Math.ceil,
+      Math.min, Math.max, Math.PI, Math.E
+    );
+    if (typeof value !== "number" || !isFinite(value)) return "The calculation did not produce a finite number.";
+    return String(Math.round(value * 1e10) / 1e10);
+  } catch (e) {
+    return "The expression could not be calculated.";
+  }
+}
+
+function toolStatus(name, args) {
+  if (name === "web_search") return "Searching the web: " + String(args.query || "").slice(0, 80);
+  if (name === "fetch_url") {
+    try {
+      return "Reading " + new URL(String(args.url || "")).hostname;
+    } catch (e) {
+      return "Reading a web page";
+    }
+  }
+  if (name === "generate_image") return "Generating an image";
+  if (name === "calculator") return "Calculating";
+  return "Working";
+}
+
+async function executeTool(name, args) {
+  try {
+    if (name === "web_search") return await webSearch(String(args.query || ""));
+    if (name === "fetch_url") return await fetchUrl(String(args.url || ""));
+    if (name === "generate_image") return generateImage(String(args.prompt || ""));
+    if (name === "calculator") return calculate(String(args.expression || ""));
+    return "Unknown tool.";
+  } catch (e) {
+    return "The tool failed: " + (e && e.message ? e.message : "unknown error");
+  }
+}
+
+function parseArgs(raw) {
+  try {
+    const parsed = JSON.parse(raw || "{}");
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch (e) {
+    return {};
+  }
+}
+
+// One streaming round against Groq. Forwards content deltas via onDelta
+// and returns { content, toolCalls }.
+async function runRound(apiKey, model, messages, toolChoice, signal, onDelta) {
   const res = await fetch(GROQ_URL, {
     method: "POST",
     headers: {
@@ -81,7 +431,9 @@ async function openGroqStream(apiKey, model, messages, signal) {
     },
     body: JSON.stringify({
       model: model,
-      messages: [{ role: "system", content: SYSTEM_PROMPT }].concat(messages),
+      messages: messages,
+      tools: TOOLS,
+      tool_choice: toolChoice,
       max_tokens: MAX_TOKENS,
       temperature: 0.7,
       stream: true,
@@ -93,22 +445,12 @@ async function openGroqStream(apiKey, model, messages, signal) {
     err.status = res.status;
     throw err;
   }
-  return res;
-}
 
-// Pipe Groq's streamed reply to the browser as simple SSE events:
-//   data: {"delta":"..."}
-//   data: [DONE]
-async function pipeStream(groqRes, res) {
-  res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
-  res.setHeader("Cache-Control", "no-cache, no-transform");
-  res.setHeader("Connection", "keep-alive");
-  res.setHeader("X-Accel-Buffering", "no");
-
-  const reader = groqRes.body.getReader();
+  const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
-  let sentAny = false;
+  let content = "";
+  const toolCalls = {};
 
   while (true) {
     const chunk = await reader.read();
@@ -121,26 +463,47 @@ async function pipeStream(groqRes, res) {
       if (line.indexOf("data:") !== 0) continue;
       const data = line.slice(5).trim();
       if (data === "[DONE]") continue;
+      let parsed;
       try {
-        const parsed = JSON.parse(data);
-        const delta =
-          parsed && parsed.choices && parsed.choices[0] && parsed.choices[0].delta
-            ? parsed.choices[0].delta.content
-            : null;
-        if (typeof delta === "string" && delta) {
-          sentAny = true;
-          res.write("data: " + JSON.stringify({ delta: delta }) + "\n\n");
-        }
+        parsed = JSON.parse(data);
       } catch (e) {
-        // Ignore partial or non-JSON lines.
+        continue;
+      }
+      const delta =
+        parsed && parsed.choices && parsed.choices[0] ? parsed.choices[0].delta : null;
+      if (!delta) continue;
+      if (typeof delta.content === "string" && delta.content) {
+        content += delta.content;
+        onDelta(delta.content);
+      }
+      if (Array.isArray(delta.tool_calls)) {
+        for (const tc of delta.tool_calls) {
+          const index = typeof tc.index === "number" ? tc.index : 0;
+          if (!toolCalls[index]) toolCalls[index] = { id: "", name: "", args: "" };
+          if (tc.id) toolCalls[index].id = tc.id;
+          if (tc.function && tc.function.name) toolCalls[index].name += tc.function.name;
+          if (tc.function && tc.function.arguments) toolCalls[index].args += tc.function.arguments;
+        }
       }
     }
   }
 
-  if (!sentAny) {
-    res.write("data: " + JSON.stringify({ error: "empty" }) + "\n\n");
+  return {
+    content: content,
+    toolCalls: Object.keys(toolCalls)
+      .map(function (k) { return toolCalls[k]; })
+      .filter(function (t) { return t.name; }),
+  };
+}
+
+async function runRoundWithFallback(apiKey, messages, toolChoice, signal, onDelta) {
+  try {
+    return await runRound(apiKey, PRIMARY_MODEL, messages, toolChoice, signal, onDelta);
+  } catch (err) {
+    if (err && err.name === "AbortError") throw err;
+    if (err.status === 401 || err.status === 403) throw err;
+    return await runRound(apiKey, FALLBACK_MODEL, messages, toolChoice, signal, onDelta);
   }
-  res.write("data: [DONE]\n\n");
 }
 
 module.exports = async function handler(req, res) {
@@ -200,7 +563,8 @@ module.exports = async function handler(req, res) {
     return;
   }
 
-  const messages = budgetMessages(cleaned);
+  const history = budgetMessages(cleaned);
+  const working = [{ role: "system", content: systemPrompt() }].concat(history);
 
   const controller = new AbortController();
   let finished = false;
@@ -212,43 +576,90 @@ module.exports = async function handler(req, res) {
     }
   });
 
-  let groqRes;
+  let streaming = false;
+  function startStream() {
+    if (streaming) return;
+    streaming = true;
+    res.setHeader("Content-Type", "text/event-stream; charset=utf-8");
+    res.setHeader("Cache-Control", "no-cache, no-transform");
+    res.setHeader("Connection", "keep-alive");
+    res.setHeader("X-Accel-Buffering", "no");
+  }
+  function sendEvent(obj) {
+    startStream();
+    res.write("data: " + JSON.stringify(obj) + "\n\n");
+  }
+
+  let sentAny = false;
   try {
-    groqRes = await openGroqStream(apiKey, PRIMARY_MODEL, messages, controller.signal);
-  } catch (err) {
-    if (err && err.name === "AbortError") return;
-    if (err.status === 401 || err.status === 403) {
-      res.status(502).json({
-        error:
-          "The AI service is unavailable right now. Please try again in a moment.",
-        groqStatus: err.status,
+    for (let round = 0; round <= MAX_TOOL_ROUNDS; round++) {
+      const toolChoice = round === MAX_TOOL_ROUNDS ? "none" : "auto";
+      const result = await runRoundWithFallback(
+        apiKey,
+        working,
+        toolChoice,
+        controller.signal,
+        function (delta) {
+          sentAny = true;
+          sendEvent({ delta: delta });
+        }
+      );
+
+      if (!result.toolCalls.length) break;
+
+      working.push({
+        role: "assistant",
+        content: result.content || null,
+        tool_calls: result.toolCalls.map(function (t, i) {
+          return {
+            id: t.id || "call_" + round + "_" + i,
+            type: "function",
+            function: { name: t.name, arguments: t.args || "{}" },
+          };
+        }),
       });
-      return;
+
+      for (let i = 0; i < result.toolCalls.length; i++) {
+        const t = result.toolCalls[i];
+        const args = parseArgs(t.args);
+        sendEvent({ status: toolStatus(t.name, args) });
+        const toolResult = await executeTool(t.name, args);
+        working.push({
+          role: "tool",
+          tool_call_id: t.id || "call_" + round + "_" + i,
+          content: String(toolResult).slice(0, 9000),
+        });
+      }
     }
-    try {
-      groqRes = await openGroqStream(apiKey, FALLBACK_MODEL, messages, controller.signal);
-    } catch (fallbackErr) {
-      if (fallbackErr && fallbackErr.name === "AbortError") return;
-      if (fallbackErr.status === 429 || err.status === 429) {
+
+    if (!sentAny) {
+      sendEvent({ error: "empty" });
+    }
+    sendEvent({ status: null });
+    startStream();
+    res.write("data: [DONE]\n\n");
+  } catch (err) {
+    if (err && err.name === "AbortError") {
+      // Client went away.
+    } else if (!streaming) {
+      if (err.status === 429) {
         res.status(429).json({
           error:
             "The free chat is busy right now (daily limit reached). Please try again later.",
         });
-        return;
+      } else {
+        res.status(502).json({
+          error:
+            "The AI service is unavailable right now. Please try again in a moment.",
+          groqStatus: err.status || null,
+        });
       }
-      res.status(502).json({
-        error:
-          "The AI service is unavailable right now. Please try again in a moment.",
-        groqStatus: fallbackErr.status || err.status || null,
-      });
-      return;
+    } else {
+      try {
+        sendEvent({ error: "stream_failed" });
+        res.write("data: [DONE]\n\n");
+      } catch (e) {}
     }
-  }
-
-  try {
-    await pipeStream(groqRes, res);
-  } catch (err) {
-    // Stream broke midway; close what we have.
   }
   finished = true;
   try {
