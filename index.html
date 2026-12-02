@@ -865,6 +865,10 @@
 
         function inlineFormat(escaped) {
           return escaped
+            .replace(/\\[()[\]]/g, "")
+            .replace(/\\times/g, "×")
+            .replace(/\\cdot/g, "·")
+            .replace(/\{,\}/g, ",")
             .replace(/`([^`]+)`/g, "<code>$1</code>")
             .replace(/!\[([^\]]*)\]\((https?:[^)\s]+)\)/g, '<img class="md-img" src="$2" alt="$1" loading="lazy">')
             .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
@@ -934,8 +938,14 @@
                 html += '<div class="code-head"><span class="code-lang">' + escapeHtml(lang || (htmlCode ? "html" : "code")) + "</span>"
                   + '<div class="code-head-actions">';
                 if (htmlCode) {
-                  html += '<button type="button" class="code-btn primary" data-action="publish" data-block="' + blockId + '">Publish</button>'
-                    + '<button type="button" class="code-btn" data-action="preview" data-block="' + blockId + '">Preview</button>'
+                  var pubForBlock = findPublished(codeText);
+                  if (!pubForBlock && published.length) {
+                    html += '<button type="button" class="code-btn primary" data-action="update-site" data-block="' + blockId + '">Update site</button>'
+                      + '<button type="button" class="code-btn" data-action="publish" data-block="' + blockId + '">Publish as new</button>';
+                  } else if (!pubForBlock) {
+                    html += '<button type="button" class="code-btn primary" data-action="publish" data-block="' + blockId + '">Publish</button>';
+                  }
+                  html += '<button type="button" class="code-btn" data-action="preview" data-block="' + blockId + '">Preview</button>'
                     + '<button type="button" class="code-btn" data-action="open" data-block="' + blockId + '">Open</button>';
                 }
                 html += '<button type="button" class="code-btn" data-action="copy" data-block="' + blockId + '">Copy</button>'
@@ -953,7 +963,6 @@
                     + "<span>Published:</span>"
                     + '<a href="' + escapeHtml(pub.url) + '" target="_blank" rel="noopener noreferrer">' + escapeHtml(pub.url) + "</a>"
                     + '<button type="button" class="code-btn" data-action="copy-link" data-block="' + blockId + '">Copy link</button>'
-                    + '<button type="button" class="code-btn" data-action="update-published" data-block="' + blockId + '">Update</button>'
                     + '<button type="button" class="code-btn" data-action="delete-published" data-block="' + blockId + '">Delete</button>'
                     + "</div>";
                 }
@@ -1317,7 +1326,7 @@
         }
 
         function updatePublished(btn, block) {
-          var entry = findPublished(block.code);
+          var entry = published[0];
           if (!entry) return;
           var old = btn.textContent;
           btn.disabled = true;
@@ -1328,9 +1337,7 @@
               entry.title = pageTitle(block.code);
               savePublished();
               renderPubList();
-              btn.disabled = false;
-              btn.textContent = "Updated";
-              setTimeout(function () { btn.textContent = old; }, 1500);
+              renderAll();
             })
             .catch(function (err) {
               btn.disabled = false;
@@ -1363,7 +1370,7 @@
           else if (action === "copy") copyText(btn, block.code);
           else if (action === "download") downloadCode(block.code, codeFilename(block));
           else if (action === "publish") publishCode(btn, block);
-          else if (action === "update-published") updatePublished(btn, block);
+          else if (action === "update-site") updatePublished(btn, block);
           else if (action === "delete-published") {
             var entry = findPublished(block.code);
             if (entry) deletePublished(entry, btn);
