@@ -736,10 +736,10 @@ module.exports = async function handler(req, res) {
     );
 
     if (first.toolCalls.length) {
-      async function runToolCalls(calls, roundTag) {
+      async function runToolCalls(calls, roundTag, assistantContent) {
         working.push({
           role: "assistant",
-          content: null,
+          content: assistantContent || "",
           tool_calls: calls.map(function (t, i) {
             return {
               id: t.id || "call_" + roundTag + "_" + i,
@@ -768,28 +768,11 @@ module.exports = async function handler(req, res) {
         }
       }
 
-      await runToolCalls(first.toolCalls, "0");
+      await runToolCalls(first.toolCalls, "0", first.content);
 
-      let answer = "";
-      for (let round = 0; round < 3; round++) {
-        const remaining = DEADLINE_MS - (Date.now() - startedAt);
-        const withTools = remaining > 15000 && round < 2;
-        const res2 = await callGroqWithFallback(
-          apiKey,
-          working,
-          withTools,
-          roundSignal
-        );
-        if (res2.content) answer = res2.content;
-        if (!res2.toolCalls.length) break;
-        await runToolCalls(res2.toolCalls, "n" + round);
-      }
-
-      if (answer) {
+      function sendAnswer(text) {
         sendEvent({ status: null });
-        // Send the finished answer in chunks so the client renders it
-        // progressively like a streamed reply.
-        let rest = answer;
+        let rest = text;
         while (rest.length > 0) {
           let cut = Math.min(rest.length, 220);
           if (cut < rest.length) {
@@ -801,6 +784,64 @@ module.exports = async function handler(req, res) {
         }
         sentAny = true;
       }
+
+      let answer = "";
+      let toolFlowFailed = false;
+      for (let round = 0; round < 3; round++) {
+        const remaining = DEADLINE_MS - (Date.now() - startedAt);
+        const withTools = remaining > 15000 && round < 2;
+        let res2;
+        try {
+          res2 = await callGroqWithFallback(
+            apiKey,
+            working,
+            withTools,
+            roundSignal
+          );
+        } catch (e) {
+          if (e && e.name === "AbortError" && controller.signal.aborted) throw e;
+          console.error(
+            "[echo] tool-flow call failed, status=" + (e && e.status ? e.status : "none")
+          );
+          toolFlowFailed = true;
+          break;
+        }
+        if (res2.content) answer = res2.content;
+        if (!res2.toolCalls.length) break;
+        await runToolCalls(res2.toolCalls, "n" + round, res2.content);
+      }
+
+      if (!answer && lastToolResult) {
+        // Plain-answer fallback: no tool messages at all, just the
+        // question plus what the tools found. Bypasses any tool-format
+        // issue and guarantees a composed answer.
+        try {
+          const plain = [{ role: "system", content: systemPrompt() }]
+            .concat(history)
+            .concat([
+              {
+                role: "user",
+                content:
+                  "Use the following information from web tools to answer my previous question. Cite sources with markdown links when URLs are present.\n\n" +
+                  lastToolResult.slice(0, 4000),
+              },
+            ]);
+          const plainRes = await callGroqWithFallback(
+            apiKey,
+            plain,
+            false,
+            roundSignal
+          );
+          if (plainRes.content) answer = plainRes.content;
+        } catch (e) {
+          if (e && e.name === "AbortError" && controller.signal.aborted) throw e;
+          console.error(
+            "[echo] plain-answer fallback failed, status=" + (e && e.status ? e.status : "none")
+          );
+        }
+      }
+
+      if (answer) sendAnswer(answer);
     }
 
     if (!sentAny && lastToolResult) {
@@ -816,9 +857,10 @@ module.exports = async function handler(req, res) {
     startStream();
     res.write("data: [DONE]\n\n");
   } catch (err) {
-    if (err && err.name === "AbortError") {
+    if (err && err.name === "AbortError" && controller.signal.aborted) {
       // Client went away.
     } else if (!streaming) {
+      console.error("[echo] request failed, status=" + (err && err.status ? err.status : "none"));
       if (err.status === 429) {
         res.status(429).json({
           error:
@@ -832,8 +874,20 @@ module.exports = async function handler(req, res) {
         });
       }
     } else {
+      console.error("[echo] stream failed, status=" + (err && err.status ? err.status : "none"));
       try {
-        sendEvent({ error: "stream_failed" });
+        if (!sentAny && lastToolResult) {
+          sendEvent({
+            delta: "Here is what I found:\n\n" + lastToolResult.slice(0, 2000),
+          });
+          sentAny = true;
+        }
+        if (!sentAny) {
+          sendEvent({
+            error: "stream_failed",
+            detail: err && err.status ? "groq " + err.status : "network",
+          });
+        }
         res.write("data: [DONE]\n\n");
       } catch (e) {}
     }
