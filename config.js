@@ -1,3 +1,2 @@
-// Замени ссылку ниже на адрес своего Cloudflare Worker (https://...workers.dev).
-// Это единственная строка, которую нужно поменять.
-window.CHAT_API_URL = "https://REPLACE-WITH-YOUR-WORKER-URL";
+// Адрес чат-сервера Echo (Vercel). Менять только если поменяется адрес проекта.
+window.CHAT_API_URL = "https://echo-lilac-iota.vercel.app/api/chat";
