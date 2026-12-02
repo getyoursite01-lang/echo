@@ -3,10 +3,12 @@
 // in Vercel project settings. Never put the key in this file.
 
 const GROQ_URL = "https://api.groq.com/openai/v1/chat/completions";
-const PRIMARY_MODEL = "llama-3.3-70b-versatile";
-const FALLBACK_MODEL = "llama-3.1-8b-instant";
+// Groq retired the Llama 3.x chat models for free accounts in Aug 2026.
+// Current free production chat models on Groq:
+const PRIMARY_MODEL = "openai/gpt-oss-120b";
+const FALLBACK_MODEL = "openai/gpt-oss-20b";
 const SYSTEM_PROMPT =
-  "You are a helpful AI assistant. Answer concisely and in the same language the user writes in. If asked who you are, say you are a free AI chat powered by Llama.";
+  "You are Echo, a helpful AI assistant. Answer concisely and in the same language the user writes in. If asked who you are, say you are Echo, a free AI chat.";
 const MAX_MESSAGES = 20;
 const MAX_CHARS = 2000;
 
@@ -41,7 +43,7 @@ async function callGroq(apiKey, model, messages) {
     body: JSON.stringify({
       model: model,
       messages: [{ role: "system", content: SYSTEM_PROMPT }].concat(messages),
-      max_tokens: 1024,
+      max_tokens: 2048,
       temperature: 0.7,
     }),
   });
@@ -135,23 +137,34 @@ module.exports = async function handler(req, res) {
     const reply = await callGroq(apiKey, PRIMARY_MODEL, messages);
     res.status(200).json({ reply: reply });
   } catch (err) {
-    if (err.status === 429) {
-      try {
-        const reply = await callGroq(apiKey, FALLBACK_MODEL, messages);
-        res.status(200).json({ reply: reply });
-        return;
-      } catch (fallbackErr) {
+    // Fall back to the second model on rate limits, missing models, or
+    // upstream failures. Auth errors (401/403) would fail the same way.
+    if (err.status === 401 || err.status === 403) {
+      res.status(502).json({
+        error:
+          "The AI service is unavailable right now. Please try again in a moment.",
+        groqStatus: err.status,
+      });
+      return;
+    }
+    try {
+      const reply = await callGroq(apiKey, FALLBACK_MODEL, messages);
+      res.status(200).json({ reply: reply });
+      return;
+    } catch (fallbackErr) {
+      if (fallbackErr.status === 429 || err.status === 429) {
         res.status(429).json({
           error:
             "The free chat is busy right now (daily limit reached). Please try again later.",
         });
         return;
       }
+      res.status(502).json({
+        error:
+          "The AI service is unavailable right now. Please try again in a moment.",
+        groqStatus: fallbackErr.status || err.status || null,
+      });
+      return;
     }
-    res.status(502).json({
-      error:
-        "The AI service is unavailable right now. Please try again in a moment.",
-      groqStatus: err.status || null,
-    });
   }
 };
