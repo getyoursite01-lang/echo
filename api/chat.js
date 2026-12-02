@@ -92,8 +92,9 @@ function systemPrompt() {
     "You are Echo, a helpful AI assistant. Answer in the same language the user writes in.",
     "Today's date is " + today + " (UTC).",
     "Be natural and helpful: give complete answers without unnecessary padding. Use markdown formatting (headings, lists, tables, code blocks) when it makes the answer clearer.",
-    "You have tools: web_search, fetch_url, generate_image, and calculator. Use web_search whenever the answer depends on current or local information (news, prices, businesses, schedules, recent events, product details). After searching, use fetch_url to read the most relevant page when the snippets are not enough. When you use web sources, cite them with markdown links. Use generate_image when the user asks for a picture, logo, or illustration, and include the returned image in your reply with markdown image syntax. Use calculator for arithmetic instead of computing in your head.",
-    "When the user asks for a website or web page, output one complete, self-contained HTML file in a single ```html code block, with all CSS and JavaScript inline. Before the code block, write one short sentence saying what you made. After the code block, briefly note what the user can change (texts, prices, colors) and remind them they can press Publish under the code to get a public link. In generated websites, use clearly marked placeholder contact details such as +1 (555) 000-0000 and 123 Main Street so the owner knows what to replace. If the user asks for real details (for example a real business), search the web for them first.",
+    "You have tools: web_search, fetch_url, generate_image, and calculator. Use web_search whenever the answer depends on current or local information (news, prices, businesses, schedules, recent events, product details). After searching, use fetch_url to read the most relevant page when the snippets are not enough. When web_search returns results, base your answer on them and cite the sources with markdown links; never claim you cannot search in real time when the tool returned results. Use generate_image when the user asks for a picture, logo, or illustration, and include the returned image in your reply with markdown image syntax. Use calculator for arithmetic instead of computing in your head, and report the exact number the calculator returns.",
+    "Write math in plain text (for example 1234 * 5678 = 6,999,652). Never use LaTeX notation such as \\(...\\), \\[...\\], or $...$.",
+    "When the user asks for a website or web page, output one complete, self-contained HTML file in a single ```html code block, with all CSS and JavaScript inline. Make every section visible on the page itself: navigation links should scroll to sections, and content must not be hidden behind tabs or accordions unless the user asks for that. Before the code block, write one short sentence saying what you made. After the code block, briefly note what the user can change (texts, prices, colors) and remind them they can press Publish under the code to get a public link, or Update site to refresh an already published page. In generated websites, use clearly marked placeholder contact details such as +1 (555) 000-0000 and 123 Main Street so the owner knows what to replace. If the user asks for real details (for example a real business), search the web for them first.",
     "When the user asks for other code, put it in a fenced code block with the language name, and add a brief explanation of how it works.",
   ].join("\n\n");
 }
@@ -214,36 +215,68 @@ function parseDdg(html) {
   return results;
 }
 
+function parseBing(html) {
+  const results = [];
+  const seen = new Set();
+  const re = /<li class="b_algo"[\s\S]*?<h2[^>]*><a[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>[\s\S]*?<p[^>]*>([\s\S]*?)<\/p>/g;
+  let m;
+  while ((m = re.exec(html)) !== null && results.length < 6) {
+    const url = m[1].replace(/&amp;/g, "&");
+    const title = stripTags(m[2]);
+    const snippet = stripTags(m[3]);
+    if (title && /^https?:\/\//.test(url) && !seen.has(url)) {
+      seen.add(url);
+      results.push({ title: title, url: url, snippet: snippet });
+    }
+  }
+  return results;
+}
+
+const SEARCH_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
+
 async function webSearch(query) {
-  const endpoints = [
-    "https://html.duckduckgo.com/html/?q=" + encodeURIComponent(query),
-    "https://lite.duckduckgo.com/lite/?q=" + encodeURIComponent(query),
+  const attempts = [
+    {
+      url: "https://html.duckduckgo.com/html/?q=" + encodeURIComponent(query),
+      parse: parseDdg,
+    },
+    {
+      url: "https://www.bing.com/search?q=" + encodeURIComponent(query) + "&setlang=en",
+      parse: parseBing,
+    },
+    {
+      url: "https://lite.duckduckgo.com/lite/?q=" + encodeURIComponent(query),
+      parse: parseDdg,
+    },
   ];
-  for (const endpoint of endpoints) {
+  for (const attempt of attempts) {
     try {
-      const res = await fetch(endpoint, {
+      const res = await fetch(attempt.url, {
         headers: {
-          "User-Agent":
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+          "User-Agent": SEARCH_UA,
           "Accept-Language": "en-US,en;q=0.9",
+          Accept: "text/html,application/xhtml+xml",
         },
         signal: timeoutSignal(9000),
       });
       if (!res.ok) continue;
       const html = await res.text();
-      const results = parseDdg(html);
+      const results = attempt.parse(html);
       if (results.length) {
-        return results
-          .map(function (r, i) {
-            return (
-              i + 1 + ". " + r.title + "\n" + r.url + (r.snippet ? "\n" + r.snippet : "")
-            );
-          })
-          .join("\n\n")
-          .slice(0, 3500);
+        return (
+          "Web search results for \"" + query + "\" (base your answer on these and cite the sources with markdown links):\n\n" +
+          results
+            .map(function (r, i) {
+              return (
+                i + 1 + ". " + r.title + "\n" + r.url + (r.snippet ? "\n" + r.snippet : "")
+              );
+            })
+            .join("\n\n")
+        ).slice(0, 3500);
       }
     } catch (e) {
-      // Try the next endpoint.
+      // Try the next search engine.
     }
   }
   return "Search is unavailable right now. Answer from your knowledge and mention that you could not search the web.";
@@ -379,7 +412,11 @@ function calculate(expression) {
       Math.min, Math.max, Math.PI, Math.E
     );
     if (typeof value !== "number" || !isFinite(value)) return "The calculation did not produce a finite number.";
-    return String(Math.round(value * 1e10) / 1e10);
+    const rounded = Math.round(value * 1e10) / 1e10;
+    return (
+      "Result: " + String(expression).trim() + " = " + rounded +
+      ". Report this exact number in your reply; do not recompute it."
+    );
   } catch (e) {
     return "The expression could not be calculated.";
   }
