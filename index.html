@@ -1536,7 +1536,11 @@
 
           function finishOk() {
             if (!fullText.trim()) {
-              finishWithError("The reply came back empty. Please try again.");
+              if (streamError && streamError !== "empty") {
+                finishWithError("Something went wrong and the reply did not come through." + (streamErrorDetail ? " (" + streamErrorDetail + ")" : "") + " Please try again.");
+              } else {
+                finishWithError("The reply came back empty. Please try again.");
+              }
               return;
             }
             chat.messages.push({ role: "assistant", content: fullText });
@@ -1573,6 +1577,7 @@
               var decoder = new TextDecoder();
               var buffer = "";
               var streamError = null;
+              var streamErrorDetail = "";
               function pump() {
                 return reader.read().then(function (chunk) {
                   if (chunk.done) {
@@ -1603,6 +1608,7 @@
                         setStatus(null);
                       } else if (parsed.error) {
                         streamError = parsed.error;
+                        if (parsed.detail) streamErrorDetail = String(parsed.detail);
                       }
                     } catch (e) {}
                   }
