@@ -76,7 +76,9 @@ module.exports = async function handler(req, res) {
     return;
   }
 
-  const apiKey = process.env.GROQ_API_KEY;
+  const apiKey = (process.env.GROQ_API_KEY || "")
+    .trim()
+    .replace(/^["']|["']$/g, "");
   if (!apiKey) {
     res.status(500).json({
       error:
@@ -147,7 +149,9 @@ module.exports = async function handler(req, res) {
       }
     }
     res.status(502).json({
-      error: "The AI service is unavailable right now. Please try again in a moment.",
+      error:
+        "The AI service is unavailable right now. Please try again in a moment.",
+      groqStatus: err.status || null,
     });
   }
 };
