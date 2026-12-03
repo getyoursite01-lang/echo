@@ -188,6 +188,11 @@ function checkHtmlCode(html) {
       if (/2048/i.test(html) && js.indexOf("Math.random") === -1) {
         issues.push("2048 needs random tile spawning (Math.random), which is missing.");
       }
+      if (/2048/i.test(html) && !/display\s*:\s*grid|grid-template/i.test(html)) {
+        issues.push(
+          "The 2048 board must be a 4x4 CSS grid (display: grid; grid-template-columns: repeat(4, 1fr)) with 16 cells."
+        );
+      }
     }
     if (js.indexOf("/api/room") !== -1) {
       if (
@@ -200,6 +205,21 @@ function checkHtmlCode(html) {
       }
       if (!/<input[^>]*(name|имя|nickname)/i.test(html)) {
         issues.push("Messenger has no display-name input; everyone will be anonymous.");
+      }
+      if (!/<input[^>]*(code|room|join|код)/i.test(html)) {
+        issues.push(
+          "Messenger has no join-by-code input; a second person cannot join the chat."
+        );
+      }
+      if (!/roomCode|chatCode|codeDisplay|codeText|showCode|id="[^"]*code[^"]*"/i.test(html + js)) {
+        issues.push(
+          "Messenger never displays the generated room code; the creator cannot share it."
+        );
+      }
+      if (!/URLSearchParams|location\.search/.test(js)) {
+        issues.push(
+          "Messenger does not read a ?room=CODE invite link (URLSearchParams/location.search missing)."
+        );
       }
     }
   }
@@ -240,6 +260,7 @@ function makeFakeElement(tag, registry) {
     appendChild(child) {
       this.children.push(child);
       registry.changed = true;
+      registry.appended = (registry.appended || 0) + 1;
       return child;
     },
     removeChild(child) {
@@ -294,6 +315,8 @@ function makeFakeElement(tag, registry) {
     set(v) {
       this._html = String(v);
       registry.changed = true;
+      const divs = (this._html.match(/<div/g) || []).length;
+      if (divs > (registry.maxDivs || 0)) registry.maxDivs = divs;
     },
   });
   return el;
@@ -405,6 +428,16 @@ function runtimeTest(html) {
       "Runtime test: the game board never draws anything (no tiles appear after load and simulated moves). The start logic likely never runs or never renders."
     );
   }
+  if (/2048/i.test(title) && !/<canvas/i.test(html)) {
+    const cells = (registry.appended || 0) + (registry.maxDivs || 0);
+    if (cells < 16) {
+      issues.push(
+        "Runtime test: the 2048 board renders only about " +
+          cells +
+          " cells; a real board is a 4x4 grid of 16 cells. Render 16 cell elements in a CSS grid."
+      );
+    }
+  }
   return issues;
 }
 
@@ -512,7 +545,7 @@ function systemPrompt(lang) {
     "When the user asks for a website or web page, output one complete, self-contained HTML file in a single ```html code block, with all CSS and JavaScript inline. Always write the website itself (all visible text: headings, menus, buttons, labels, descriptions) in English, even when the request is in another language, unless the user explicitly asks for a different language. Your chat explanation around the code block stays in the user's language. Make every section visible on the page itself: navigation links should scroll to sections, and content must not be hidden behind tabs or accordions unless the user asks for that. Before the code block, write one short sentence saying what you made. After the code block, briefly note what the user can change (texts, prices, colors) and remind them they can press Publish under the code to get a public link, or Update site to refresh an already published page. In generated websites, use clearly marked placeholder contact details such as +1 (555) 000-0000 and 123 Main Street so the owner knows what to replace. If the user asks for real details (for example a real business), search the web for them first.",
     "When the user asks for other code, put it in a fenced code block with the language name, and add a brief explanation of how it works.",
     "Code quality rules for everything you generate: produce complete working code, never placeholder or TODO logic. Before finishing, mentally run through the logic: every function you call must be defined, every button and control must be wired to a handler, every variable must exist, and there must be no syntax errors. For games, always include a short how-to-play line, a score display, a restart button, keyboard controls, visible on-screen direction buttons (← ↑ → ↓) that work with mouse and touch, AND touch/swipe controls, and clear win and lose states; implement the core rules exactly (for example, in 2048 equal tiles merge only once per move, a new tile appears after each valid move, the score grows by merged values, and the game ends when no moves remain).",
-    "When the user asks for a chat, messenger, or multiplayer feature, use this built-in relay API, which really delivers messages between devices: send with POST https://echo-lilac-iota.vercel.app/api/room and JSON body {room, name, type: 'msg', text}; also POST type 'join' when entering a room and type 'leave' when leaving. Receive with GET https://echo-lilac-iota.vercel.app/api/room?room=CODE&since=TIMESTAMP, which returns {messages: [{id, type, name, text, ts}]}. Poll every 2 seconds, dedupe by id, render join/leave entries as small centered system lines (for example 'Bob joined'), never as empty messages, and skip any message whose text is empty. Room codes are 8 characters (A-Z, 0-9): generate a random code for a new chat, show it big with a copy button, and let the other person join by pasting the code or opening a ?room=CODE link. Never build chat on localStorage alone: it cannot reach other devices.",
+    "When the user asks for a chat, messenger, or multiplayer feature, use this built-in relay API, which really delivers messages between devices: send with POST https://echo-lilac-iota.vercel.app/api/room and JSON body {room, name, type: 'msg', text}; also POST type 'join' when entering a room and type 'leave' when leaving. Receive with GET https://echo-lilac-iota.vercel.app/api/room?room=CODE&since=TIMESTAMP, which returns {messages: [{id, type, name, text, ts}]}. Poll every 2 seconds, dedupe by id, render join/leave entries as small centered system lines (for example 'Bob joined'), never as empty messages, and skip any message whose text is empty. Room codes are 8 characters (A-Z, 0-9): the start screen must have a display-name input, a Create button that generates a random code and SHOWS it big with a copy button and a ?room=CODE share link, and a Join input where the other person pastes a code; opening a ?room=CODE link must auto-join (read it with URLSearchParams). Keep a Set of shown message ids so polling never duplicates messages. Never build chat on localStorage alone: it cannot reach other devices.",
   ].join("\n\n");
 }
 
@@ -921,17 +954,20 @@ async function webSearch(query) {
   }
   for (const variant of variants) {
     if (outcome && outcome.strong) break;
-    const retry = await runSearchAttempts(
-      variant,
-      searchAttempts(variant).slice(0, 3)
-    );
+    const retry = await runSearchAttempts(variant, searchAttempts(variant));
     if (retry && (!outcome || retry.scoreSum > outcome.scoreSum)) {
       outcome = retry;
       query = variant;
     }
   }
-  if (outcome && outcome.results.length && outcome.scoreSum >= 4) {
-    return formatResults(query, outcome.results);
+  if (outcome && outcome.results.length) {
+    const scored = scoreResults(query, outcome.results);
+    const hasRelevant = scored.some(function (s) {
+      return s.score >= 2;
+    });
+    if (hasRelevant || outcome.scoreSum >= 3) {
+      return formatResults(query, outcome.results);
+    }
   }
   return "Search is unavailable right now. Answer from your knowledge and mention that you could not search the web.";
 }
@@ -1516,8 +1552,7 @@ module.exports = async function handler(req, res) {
       sendEvent({ status: "Searching the web..." });
       const query = buildSearchQuery(lastUserText);
       const results = await webSearch(query);
-      if (results && results.indexOf("Search is unavailable") !== 0) {
-        let context = results;
+      if (results && results.indexOf("Search is unavailable") !== 0) {        let context = results;
         const priceIntent = /(стоит|цена|цены|стоимость|price|cost|how much)/i.test(lastUserText);
         if (priceIntent && results.indexOf("$") === -1) {
           const urls = extractResultUrls(results).slice(0, 3);
@@ -1549,6 +1584,15 @@ module.exports = async function handler(req, res) {
             "\n\nAnswer the user's question using this information. Write your reply in " +
             userLang +
             ". Name the businesses and prices you found and cite sources with markdown links. If a price is not listed anywhere, say which businesses you checked and that their prices are not published online. You may open more pages with fetch_url if needed. Never refuse or say you have no data when results are provided above.",
+        });
+      } else {
+        buffered = true;
+        working.push({
+          role: "system",
+          content:
+            "The user's question needs current web information. Use the web_search tool now with a specific English query (include the city and what to find), then open the most relevant result with fetch_url if prices or details are missing. Answer in " +
+            userLang +
+            " with business names, prices, and source links. Never say you cannot search.",
         });
       }
       sendEvent({ status: null });
@@ -1725,10 +1769,14 @@ module.exports = async function handler(req, res) {
         const htmlBlock = extractHtmlBlock(pendingAnswer);
         if (htmlBlock) {
           let issues = checkHtmlCode(htmlBlock).concat(runtimeTest(htmlBlock));
-          for (let attempt = 0; attempt < 2 && issues.length; attempt++) {
+          for (let attempt = 0; attempt < 3 && issues.length; attempt++) {
             sendEvent({ status: "Checking and fixing the code..." });
             await recordMistakes(issues);
             try {
+              const rewrite =
+                attempt === 2
+                  ? "\n\nRewrite the file from scratch with this structure: for a 2048 game use a 4x4 CSS grid with 16 cell divs, an init() function that is CALLED on page load, spawnRandomTile() using Math.random, move(direction) with merge-once rules, score display, Restart button, four on-screen direction buttons, arrow keys, and touch swipes. For a messenger use a start screen with a name input, a Create button that generates a code and SHOWS it big with a copy button and ?room=CODE link, a Join input for pasting a code, ?room=CODE auto-join via URLSearchParams, a seen-ids Set for deduplication, and join/leave system lines."
+                  : "";
               const repairMessages = [
                 { role: "system", content: systemPrompt(userLang) },
                 {
@@ -1736,7 +1784,9 @@ module.exports = async function handler(req, res) {
                   content:
                     "Here is an HTML file you generated. It has these problems:\n- " +
                     issues.join("\n- ") +
-                    "\n\nReturn the complete corrected HTML file in a single ```html code block, with one short sentence before it. Fix every problem: every getElementById id must exist in the HTML, all buttons and controls must be wired to handlers, the start/init function must actually be called so the page draws on load, and the JavaScript must run without errors.\n\n```html\n" +
+                    "\n\nReturn the complete corrected HTML file in a single ```html code block, with one short sentence before it. Fix every problem: every getElementById id must exist in the HTML, all buttons and controls must be wired to handlers, the start/init function must actually be called so the page draws on load, and the JavaScript must run without errors." +
+                    rewrite +
+                    "\n\n```html\n" +
                     extractHtmlBlock(pendingAnswer) +
                     "\n```",
                 },
