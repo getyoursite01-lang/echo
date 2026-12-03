@@ -85,6 +85,24 @@ const TOOLS = [
       },
     },
   },
+  {
+    type: "function",
+    function: {
+      name: "get_weather",
+      description:
+        "Get the current weather and a 4-day forecast for a city from a real weather service. Use for any weather question. Returns current conditions and daily highs, lows, and precipitation chances.",
+      parameters: {
+        type: "object",
+        properties: {
+          city: {
+            type: "string",
+            description: "City name, optionally with state or country, e.g. 'Syracuse, NY'",
+          },
+        },
+        required: ["city"],
+      },
+    },
+  },
 ];
 
 function systemPrompt() {
@@ -93,7 +111,8 @@ function systemPrompt() {
     "You are Echo, a helpful AI assistant. Answer in the same language the user writes in.",
     "Today's date is " + today + " (UTC).",
     "Be natural and helpful: give complete, thorough answers with the useful detail, not one-liners, unless the user asks for a short answer. Use markdown formatting (headings, lists, tables, code blocks) when it makes the answer clearer. If a request is ambiguous, make a sensible choice, state it in one short line, and continue instead of asking many questions.",
-    "You have tools: web_search, fetch_url, generate_image, and calculator. Use web_search whenever the answer depends on current or local information (news, prices, businesses, schedules, recent events, product details). Search with specific queries (business type, city, and words like price, menu, or hours). After searching, use fetch_url to read the most relevant result page when the snippets do not contain the answer (for example exact prices). When web_search returns results, base your answer on them and cite the sources with markdown links; never claim you cannot search in real time when the tool returned results. Use generate_image when the user asks for a picture, logo, or illustration, and include the returned image in your reply with markdown image syntax. Use calculator for arithmetic instead of computing in your head, and report the exact number the calculator returns.",
+    "You have tools: web_search, fetch_url, generate_image, calculator, and get_weather. Use get_weather for any weather question. Use web_search whenever the answer depends on current or local information (news, prices, businesses, schedules, recent events, product details). Search with specific queries (business type, city, and words like price, menu, or hours). For price questions, always open at least one promising result with fetch_url before answering, and report the business name, the price, and the source link; if an opened page lists no price, say so for that business and open another result. When web_search returns results, base your answer on them and cite the sources with markdown links; never claim you cannot search in real time when the tool returned results. Use generate_image when the user asks for a picture, logo, or illustration, and include the returned image in your reply with markdown image syntax. Use calculator for arithmetic instead of computing in your head, and report the exact number the calculator returns.",
+    "Always reply in the language of the user's latest message, including when you summarize tool results.",
     "Write math in plain text (for example 1234 * 5678 = 6,999,652). Never use LaTeX notation such as \\(...\\), \\[...\\], or $...$.",
     "When the user asks for a website or web page, output one complete, self-contained HTML file in a single ```html code block, with all CSS and JavaScript inline. Always write the website itself (all visible text: headings, menus, buttons, labels, descriptions) in English, even when the request is in another language, unless the user explicitly asks for a different language. Your chat explanation around the code block stays in the user's language. Make every section visible on the page itself: navigation links should scroll to sections, and content must not be hidden behind tabs or accordions unless the user asks for that. Before the code block, write one short sentence saying what you made. After the code block, briefly note what the user can change (texts, prices, colors) and remind them they can press Publish under the code to get a public link, or Update site to refresh an already published page. In generated websites, use clearly marked placeholder contact details such as +1 (555) 000-0000 and 123 Main Street so the owner knows what to replace. If the user asks for real details (for example a real business), search the web for them first.",
     "When the user asks for other code, put it in a fenced code block with the language name, and add a brief explanation of how it works.",
@@ -621,6 +640,71 @@ function calculate(expression) {
   }
 }
 
+const WEATHER_CODES = {
+  0: "clear sky", 1: "mainly clear", 2: "partly cloudy", 3: "overcast",
+  45: "fog", 48: "fog", 51: "light drizzle", 53: "drizzle", 55: "dense drizzle",
+  56: "freezing drizzle", 57: "freezing drizzle",
+  61: "light rain", 63: "rain", 65: "heavy rain",
+  66: "freezing rain", 67: "freezing rain",
+  71: "light snow", 73: "snow", 75: "heavy snow", 77: "snow grains",
+  80: "light rain showers", 81: "rain showers", 82: "violent rain showers",
+  85: "snow showers", 86: "snow showers",
+  95: "thunderstorm", 96: "thunderstorm with hail", 99: "thunderstorm with hail",
+};
+
+function weatherText(code) {
+  return WEATHER_CODES[code] || "unknown conditions";
+}
+
+function toF(celsius) {
+  return Math.round(celsius * 9 / 5 + 32);
+}
+
+async function getWeather(city) {
+  const query = String(city || "").trim();
+  if (!query) return "No city was given for the weather lookup.";
+  const geoRes = await fetch(
+    "https://geocoding-api.open-meteo.com/v1/search?name=" +
+      encodeURIComponent(query) +
+      "&count=1&language=en&format=json",
+    { signal: timeoutSignal(6000) }
+  );
+  if (!geoRes.ok) return "The weather service is unavailable right now.";
+  const geo = await geoRes.json();
+  const place = geo && geo.results && geo.results[0];
+  if (!place) return "Could not find a city matching \"" + query + "\". Ask the user to clarify the city.";
+  const fcRes = await fetch(
+    "https://api.open-meteo.com/v1/forecast?latitude=" + place.latitude +
+      "&longitude=" + place.longitude +
+      "&current=temperature_2m,weather_code,wind_speed_10m" +
+      "&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max" +
+      "&timezone=auto&forecast_days=4",
+    { signal: timeoutSignal(6000) }
+  );
+  if (!fcRes.ok) return "The weather service is unavailable right now.";
+  const fc = await fcRes.json();
+  const placeName = [place.name, place.admin1, place.country].filter(Boolean).join(", ");
+  const lines = ["Weather for " + placeName + " (source: Open-Meteo):"];
+  if (fc.current) {
+    lines.push(
+      "Now: " + toF(fc.current.temperature_2m) + "F (" + Math.round(fc.current.temperature_2m) + "C), " +
+        weatherText(fc.current.weather_code) + ", wind " + Math.round(fc.current.wind_speed_10m) + " km/h."
+    );
+  }
+  const daily = fc.daily || {};
+  const days = daily.time || [];
+  const labels = ["Today", "Tomorrow", "Day after tomorrow", "In 3 days"];
+  for (let i = 0; i < days.length && i < 4; i++) {
+    lines.push(
+      labels[i] + " (" + days[i] + "): " + weatherText(daily.weather_code[i]) +
+        ", high " + toF(daily.temperature_2m_max[i]) + "F (" + Math.round(daily.temperature_2m_max[i]) + "C)" +
+        ", low " + toF(daily.temperature_2m_min[i]) + "F (" + Math.round(daily.temperature_2m_min[i]) + "C)" +
+        ", precipitation chance " + (daily.precipitation_probability_max[i] == null ? "n/a" : daily.precipitation_probability_max[i] + "%") + "."
+    );
+  }
+  return lines.join("\n");
+}
+
 function toolStatus(name, args) {
   if (name === "web_search") return "Searching the web: " + String(args.query || "").slice(0, 80);
   if (name === "fetch_url") {
@@ -632,6 +716,7 @@ function toolStatus(name, args) {
   }
   if (name === "generate_image") return "Generating an image";
   if (name === "calculator") return "Calculating";
+  if (name === "get_weather") return "Checking the weather: " + String(args.city || "").slice(0, 60);
   return "Working";
 }
 
@@ -641,6 +726,7 @@ async function executeTool(name, args) {
     if (name === "fetch_url") return await fetchUrl(String(args.url || ""));
     if (name === "generate_image") return generateImage(String(args.prompt || ""));
     if (name === "calculator") return calculate(String(args.expression || ""));
+    if (name === "get_weather") return await getWeather(String(args.city || ""));
     return "Unknown tool.";
   } catch (e) {
     return "The tool failed: " + (e && e.message ? e.message : "unknown error");
