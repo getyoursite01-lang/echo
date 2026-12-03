@@ -1,1 +1,1 @@
-{"functions":{"api/chat.js":{"maxDuration":60},"api/page.js":{"maxDuration":30},"api/publish.js":{"maxDuration":30}},"rewrites":[{"destination":"/api/page?id=:id","source":"/p/:id"}]}
+{"functions": {"api/chat.js": {"maxDuration": 60}, "api/page.js": {"maxDuration": 30}, "api/publish.js": {"maxDuration": 30}, "api/room.js": {"maxDuration": 30}}, "rewrites": [{"destination": "/api/page?id=:id", "source": "/p/:id"}]}
