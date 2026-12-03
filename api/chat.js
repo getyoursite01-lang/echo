@@ -10,6 +10,7 @@
 //   data: [DONE]
 
 const GROQ_URL = "https://api.groq.com/openai/v1/chat/completions";
+const vm = require("vm");
 // Groq retired the Llama 3.x chat models for free accounts in Aug 2026.
 // Current free production chat models on Groq:
 const PRIMARY_MODEL = "openai/gpt-oss-120b";
@@ -153,15 +154,256 @@ function checkHtmlCode(html) {
       if (js.indexOf("addEventListener") === -1 && js.indexOf("onclick") === -1) {
         issues.push("The game has no event listeners, so its controls cannot work.");
       }
-      if (!/<button/i.test(html) || !/[←↑→↓▲▼◀▶]|&#859[0-9];|&[lrud]arr;|aria-label="(up|down|left|right)"/i.test(html)) {
+      const buttons = html.match(/<button[^>]*>[\s\S]*?<\/button>/gi) || [];
+      const dirButtons = buttons.filter(function (b) {
+        return /[←↑→↓▲▼◀▶]|&#859[0-9];|&[lrud]arr;|aria-label="(up|down|left|right)"|id="[^"]*(up|down|left|right)[^"]*"|class="[^"]*(up|down|left|right)[^"]*"/i.test(b);
+      });
+      if (dirButtons.length < 4) {
         issues.push(
-          "The game has no visible on-screen direction buttons (← ↑ → ↓); phone players need them."
+          "The game does not have four visible on-screen direction buttons (← ↑ → ↓); phone players need them."
         );
       }
       if (js.indexOf("touchstart") === -1 && js.indexOf("touchend") === -1) {
         issues.push("The game has no touch/swipe controls for phones.");
       }
+      const fnDefs = [];
+      const fnRe = /function\s+([A-Za-z_$][\w$]*)\s*\(/g;
+      while ((m = fnRe.exec(js)) !== null) fnDefs.push(m[1]);
+      const initNames = fnDefs.filter(function (n) {
+        return /^(init|start|new|reset|setup|begin)/i.test(n);
+      });
+      if (initNames.length) {
+        const called = initNames.some(function (n) {
+          const calls = js.match(new RegExp("\\b" + n + "\\s*\\(", "g")) || [];
+          return calls.length >= 2;
+        });
+        if (!called) {
+          issues.push(
+            "The game defines " +
+              initNames.join("/") +
+              " but never calls it, so the board stays empty."
+          );
+        }
+      }
+      if (/2048/i.test(html) && js.indexOf("Math.random") === -1) {
+        issues.push("2048 needs random tile spawning (Math.random), which is missing.");
+      }
     }
+    if (js.indexOf("/api/room") !== -1) {
+      if (
+        js.indexOf("setInterval") !== -1 &&
+        !/new Set|seenIds|seen\[|lastTs|lastSeen|shownIds/.test(js)
+      ) {
+        issues.push(
+          "Messenger polling has no deduplication (no seen-ids set or advancing since timestamp); messages will repeat on every poll."
+        );
+      }
+      if (!/<input[^>]*(name|имя|nickname)/i.test(html)) {
+        issues.push("Messenger has no display-name input; everyone will be anonymous.");
+      }
+    }
+  }
+  return issues;
+}
+
+function fireFake(el, type, ev) {
+  const list = (el && el._listeners && el._listeners[type]) || [];
+  for (const fn of list) {
+    fn(Object.assign({ preventDefault() {}, stopPropagation() {}, target: el }, ev));
+  }
+}
+
+function makeFakeElement(tag, registry) {
+  const el = {
+    tagName: String(tag || "div").toUpperCase(),
+    children: [],
+    style: {},
+    dataset: {},
+    width: 300,
+    height: 300,
+    classList: {
+      add() {},
+      remove() {},
+      toggle() {},
+      contains() {
+        return false;
+      },
+    },
+    _listeners: {},
+    _text: "",
+    _html: "",
+    value: "",
+    addEventListener(type, fn) {
+      (this._listeners[type] = this._listeners[type] || []).push(fn);
+    },
+    removeEventListener() {},
+    appendChild(child) {
+      this.children.push(child);
+      registry.changed = true;
+      return child;
+    },
+    removeChild(child) {
+      this.children = this.children.filter(function (c) {
+        return c !== child;
+      });
+    },
+    querySelector() {
+      return makeFakeElement("div", registry);
+    },
+    querySelectorAll() {
+      return [];
+    },
+    getBoundingClientRect() {
+      return { width: 100, height: 100, top: 0, left: 0 };
+    },
+    getContext() {
+      return new Proxy(
+        {},
+        {
+          get() {
+            return function () {};
+          },
+          set() {
+            return true;
+          },
+        }
+      );
+    },
+    focus() {},
+    click() {
+      fireFake(this, "click", {});
+    },
+    setAttribute() {},
+    getAttribute() {
+      return null;
+    },
+  };
+  Object.defineProperty(el, "textContent", {
+    get() {
+      return this._text;
+    },
+    set(v) {
+      this._text = String(v);
+      registry.changed = true;
+    },
+  });
+  Object.defineProperty(el, "innerHTML", {
+    get() {
+      return this._html;
+    },
+    set(v) {
+      this._html = String(v);
+      registry.changed = true;
+    },
+  });
+  return el;
+}
+
+// Actually runs the generated page's JavaScript against a minimal fake
+// DOM, simulates load + arrow keys + button clicks, and reports crashes
+// or a board that never draws. This catches dead-on-arrival games that
+// static checks cannot see.
+function runtimeTest(html) {
+  const issues = [];
+  const scripts = [];
+  const re = /<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/gi;
+  let m;
+  while ((m = re.exec(html)) !== null) scripts.push(m[1]);
+  const js = scripts.join("\n;\n");
+  if (!js.trim()) return issues;
+  const registry = { changed: false };
+  const byId = {};
+  const idRe = /\bid\s*=\s*"([^"]+)"/g;
+  while ((m = idRe.exec(html)) !== null) {
+    byId[m[1]] = makeFakeElement("div", registry);
+  }
+  const docListeners = {};
+  const documentStub = {
+    getElementById(id) {
+      return byId[id] || (byId[id] = makeFakeElement("div", registry));
+    },
+    querySelector(sel) {
+      const idm = String(sel).match(/#([A-Za-z0-9_-]+)/);
+      if (idm) return this.getElementById(idm[1]);
+      return makeFakeElement("div", registry);
+    },
+    querySelectorAll() {
+      return [];
+    },
+    createElement(tag) {
+      return makeFakeElement(tag, registry);
+    },
+    addEventListener(type, fn) {
+      (docListeners[type] = docListeners[type] || []).push(fn);
+    },
+    body: makeFakeElement("body", registry),
+    documentElement: makeFakeElement("html", registry),
+  };
+  let timerCount = 0;
+  const sandbox = {
+    console: { log() {}, warn() {}, error() {} },
+    document: documentStub,
+    localStorage: {
+      getItem() {
+        return null;
+      },
+      setItem() {},
+      removeItem() {},
+    },
+    setTimeout(fn) {
+      if (++timerCount < 50) {
+        try {
+          fn();
+        } catch (e) {}
+      }
+      return 0;
+    },
+    setInterval() {
+      return 0;
+    },
+    clearTimeout() {},
+    clearInterval() {},
+    requestAnimationFrame(fn) {
+      try {
+        fn();
+      } catch (e) {}
+    },
+    alert() {},
+    Math: Math,
+    JSON: JSON,
+    Date: Date,
+  };
+  sandbox.window = sandbox;
+  sandbox.globalThis = sandbox;
+  try {
+    vm.runInNewContext(js, sandbox, { timeout: 800 });
+  } catch (e) {
+    issues.push(
+      "Runtime test: the JavaScript crashes on load: " +
+        String((e && e.message) || e).slice(0, 160)
+    );
+    return issues;
+  }
+  try {
+    for (const fn of docListeners["DOMContentLoaded"] || []) fn({});
+    for (const key of ["ArrowLeft", "ArrowUp", "ArrowRight", "ArrowDown"]) {
+      for (const fn of docListeners["keydown"] || []) {
+        fn({ key: key, preventDefault() {} });
+      }
+    }
+    for (const id of Object.keys(byId)) fireFake(byId[id], "click", {});
+  } catch (e) {
+    issues.push(
+      "Runtime test: interacting with the page crashes: " +
+        String((e && e.message) || e).slice(0, 160)
+    );
+    return issues;
+  }
+  const title = (html.match(/<title>([^<]*)<\/title>/i) || [])[1] || "";
+  if (/game|2048|snake|tetris/i.test(title) && !registry.changed) {
+    issues.push(
+      "Runtime test: the game board never draws anything (no tiles appear after load and simulated moves). The start logic likely never runs or never renders."
+    );
   }
   return issues;
 }
@@ -668,19 +910,27 @@ function searchAttempts(query) {
 
 async function webSearch(query) {
   let outcome = await runSearchAttempts(query, searchAttempts(query));
-  if (!outcome || !outcome.strong) {
-    // One retry with a more specific query.
-    const retryQuery = query + " services prices";
+  const variants = [query + " services prices"];
+  if (queryState(query) === "NY") {
+    // Local-business queries: Yelp/Booksy pages carry real Syracuse
+    // shops and prices, while general results geolocate to Virginia.
+    variants.push(
+      query.replace(/\b(price|prices|services|cost)\b/gi, "").trim() + " yelp"
+    );
+    variants.push(query.replace(/\b(price|prices|cost)\b/gi, "").trim() + " booksy");
+  }
+  for (const variant of variants) {
+    if (outcome && outcome.strong) break;
     const retry = await runSearchAttempts(
-      retryQuery,
-      searchAttempts(retryQuery).slice(0, 3)
+      variant,
+      searchAttempts(variant).slice(0, 3)
     );
     if (retry && (!outcome || retry.scoreSum > outcome.scoreSum)) {
       outcome = retry;
-      query = retryQuery;
+      query = variant;
     }
   }
-  if (outcome && outcome.results.length) {
+  if (outcome && outcome.results.length && outcome.scoreSum >= 4) {
     return formatResults(query, outcome.results);
   }
   return "Search is unavailable right now. Answer from your knowledge and mention that you could not search the web.";
@@ -1276,7 +1526,17 @@ module.exports = async function handler(req, res) {
               sendEvent({ status: "Reading " + new URL(u).hostname });
             } catch (e) {}
             const pageText = await fetchUrl(u);
-            context += "\n\nOpened page " + u + ":\n" + String(pageText).slice(0, 3500);
+            const pageStr = String(pageText);
+            // Skip pages about other states when the user asked about
+            // Syracuse/NY (chain location pages list VA/MD/DC shops).
+            if (
+              queryState(query) === "NY" &&
+              pageStr.toLowerCase().indexOf("syracuse") === -1 &&
+              /, (va|md|dc)\b|arlington|gaithersburg/i.test(pageStr)
+            ) {
+              continue;
+            }
+            context += "\n\nOpened page " + u + ":\n" + pageStr.slice(0, 3500);
           }
         }
         lastToolResult = context;
@@ -1434,43 +1694,77 @@ module.exports = async function handler(req, res) {
       if (answer) sendAnswer(answer);
     }
 
-    if (buffered && pendingAnswer) {
-      if (codeIntent) {
-        const htmlBlock = extractHtmlBlock(pendingAnswer);
-      if (htmlBlock) {
-        const issues = checkHtmlCode(htmlBlock);
-        if (issues.length) {
-          sendEvent({ status: "Checking and fixing the code..." });
-          await recordMistakes(issues);
-          try {
-            const repairMessages = [
-              { role: "system", content: systemPrompt(userLang) },
+    if (buffered && !pendingAnswer && lastToolResult) {
+      // Guaranteed compose step: never leave a search answer as a raw
+      // results dump when the model produced no text of its own.
+      try {
+        const compose = await callGroqWithFallback(
+          apiKey,
+          [{ role: "system", content: systemPrompt(userLang) }]
+            .concat(history)
+            .concat([
               {
                 role: "user",
                 content:
-                  "Here is an HTML file you generated. It has these problems:\n- " +
-                  issues.join("\n- ") +
-                  "\n\nReturn the complete corrected HTML file in a single ```html code block, with one short sentence before it. Fix every problem: every getElementById id must exist in the HTML, all buttons and controls must be wired to handlers, and the JavaScript must run without errors.\n\n```html\n" +
-                  htmlBlock +
-                  "\n```",
+                  "Use this information to answer my question now, in " +
+                  userLang +
+                  ". Name the businesses and prices you found and cite sources with markdown links. If prices are not published, say which businesses you checked and that their prices are not online.\n\n" +
+                  lastToolResult.slice(0, 4000),
               },
-            ];
-            const repaired = await callGroqWithFallback(
-              apiKey,
-              repairMessages,
-              roundSignal
-            );
-            const repairedHtml = extractHtmlBlock(repaired.content);
-            if (repairedHtml && repairedHtml.length > 100) {
-              pendingAnswer = pendingAnswer.replace(htmlBlock, repairedHtml);
-              const issues2 = checkHtmlCode(repairedHtml);
-              if (issues2.length) await recordMistakes(issues2);
+            ]),
+          roundSignal
+        );
+        if (compose.content) pendingAnswer = compose.content;
+      } catch (e) {
+        if (e && e.name === "AbortError" && controller.signal.aborted) throw e;
+      }
+    }
+
+    if (buffered && pendingAnswer) {
+      if (codeIntent) {
+        const htmlBlock = extractHtmlBlock(pendingAnswer);
+        if (htmlBlock) {
+          let issues = checkHtmlCode(htmlBlock).concat(runtimeTest(htmlBlock));
+          for (let attempt = 0; attempt < 2 && issues.length; attempt++) {
+            sendEvent({ status: "Checking and fixing the code..." });
+            await recordMistakes(issues);
+            try {
+              const repairMessages = [
+                { role: "system", content: systemPrompt(userLang) },
+                {
+                  role: "user",
+                  content:
+                    "Here is an HTML file you generated. It has these problems:\n- " +
+                    issues.join("\n- ") +
+                    "\n\nReturn the complete corrected HTML file in a single ```html code block, with one short sentence before it. Fix every problem: every getElementById id must exist in the HTML, all buttons and controls must be wired to handlers, the start/init function must actually be called so the page draws on load, and the JavaScript must run without errors.\n\n```html\n" +
+                    extractHtmlBlock(pendingAnswer) +
+                    "\n```",
+                },
+              ];
+              const repaired = await callGroqWithFallback(
+                apiKey,
+                repairMessages,
+                roundSignal
+              );
+              const repairedHtml = extractHtmlBlock(repaired.content);
+              if (repairedHtml && repairedHtml.length > 100) {
+                pendingAnswer = pendingAnswer.replace(
+                  extractHtmlBlock(pendingAnswer),
+                  repairedHtml
+                );
+                issues = checkHtmlCode(repairedHtml).concat(
+                  runtimeTest(repairedHtml)
+                );
+                if (issues.length) await recordMistakes(issues);
+              } else {
+                break;
+              }
+            } catch (e) {
+              if (e && e.name === "AbortError" && controller.signal.aborted) throw e;
+              break;
             }
-          } catch (e) {
-            if (e && e.name === "AbortError" && controller.signal.aborted) throw e;
           }
           sendEvent({ status: null });
-        }
         }
       }
       if (userLang === "Russian") {
