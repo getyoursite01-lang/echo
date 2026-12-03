@@ -447,45 +447,85 @@ function runtimeTest(html) {
 }
 
 // Echo's long-term mistake memory: short notes about code problems found
-// in earlier generations, stored in Vercel Blob and fed back into later
-// code requests so the same mistakes are not repeated.
-const MISTAKES_PATH = "echo-memory/mistakes.json";
+// in earlier generations, stored in the echo GitHub repository under
+// data/echo-memory/ (GitHub Contents API) and fed back into later code
+// requests so the same mistakes are not repeated.
+const MISTAKES_PATH = "data/echo-memory/mistakes.json";
+
+function ghMistakesHeaders(extra) {
+  return Object.assign(
+    {
+      Authorization: "Bearer " + (process.env.GITHUB_TOKEN || ""),
+      Accept: "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2022-11-28",
+      "User-Agent": "echo-storage",
+    },
+    extra || {}
+  );
+}
+
+function ghMistakesUrl() {
+  const repo = process.env.GITHUB_REPO || "getyoursite01-lang/echo";
+  return "https://api.github.com/repos/" + repo + "/contents/" + MISTAKES_PATH;
+}
+
+async function ghGetMistakesFile() {
+  const branch = process.env.GITHUB_BRANCH || "main";
+  const res = await fetch(ghMistakesUrl() + "?ref=" + encodeURIComponent(branch), {
+    headers: ghMistakesHeaders(),
+  });
+  if (res.status === 404) return null;
+  if (!res.ok) return null;
+  const data = await res.json();
+  const text = Buffer.from(String(data.content || "").replace(/\n/g, ""), "base64").toString("utf8");
+  let mistakes = [];
+  try {
+    const parsed = JSON.parse(text);
+    mistakes = Array.isArray(parsed.mistakes) ? parsed.mistakes : [];
+  } catch (e) {
+    mistakes = [];
+  }
+  return { sha: data.sha, mistakes: mistakes };
+}
 
 async function loadMistakes() {
-  const storeId = process.env.BLOB_STORE_ID;
-  if (!storeId) return [];
+  if (!process.env.GITHUB_TOKEN) return [];
   try {
-    const base =
-      "https://" + String(storeId).toLowerCase() + ".public.blob.vercel-storage.com";
-    const res = await fetch(base + "/" + MISTAKES_PATH + "?t=" + Date.now());
-    if (!res.ok) return [];
-    const data = await res.json();
-    return Array.isArray(data.mistakes) ? data.mistakes.slice(-20) : [];
+    const file = await ghGetMistakesFile();
+    return file ? file.mistakes.slice(-20) : [];
   } catch (e) {
     return [];
   }
 }
 
 async function recordMistakes(issues) {
-  const token = process.env.BLOB_READ_WRITE_TOKEN;
-  if (!token || !issues.length) return;
+  if (!process.env.GITHUB_TOKEN || !issues.length) return;
   try {
-    const existing = await loadMistakes();
-    const today = new Date().toISOString().slice(0, 10);
-    for (const issue of issues) {
-      const line = today + ": " + String(issue).slice(0, 200);
-      if (existing.indexOf(line) === -1) existing.push(line);
+    const branch = process.env.GITHUB_BRANCH || "main";
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const file = await ghGetMistakesFile().catch(function () {
+        return null;
+      });
+      const existing = file ? file.mistakes.slice() : [];
+      const today = new Date().toISOString().slice(0, 10);
+      for (const issue of issues) {
+        const line = today + ": " + String(issue).slice(0, 200);
+        if (existing.indexOf(line) === -1) existing.push(line);
+      }
+      const payload = {
+        message: "Echo: record code mistakes",
+        content: Buffer.from(JSON.stringify({ mistakes: existing.slice(-20) }), "utf8").toString("base64"),
+        branch: branch,
+      };
+      if (file && file.sha) payload.sha = file.sha;
+      const res = await fetch(ghMistakesUrl(), {
+        method: "PUT",
+        headers: ghMistakesHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify(payload),
+      });
+      if (res.ok) return;
+      if (res.status !== 409 && res.status !== 422) return;
     }
-    await fetch("https://blob.vercel-storage.com/" + MISTAKES_PATH, {
-      method: "PUT",
-      headers: {
-        Authorization: "Bearer " + token,
-        "x-add-random-suffix": "0",
-        "x-content-type": "application/json",
-        "x-cache-control-max-age": "0",
-      },
-      body: JSON.stringify({ mistakes: existing.slice(-20) }),
-    });
   } catch (e) {}
 }
 
