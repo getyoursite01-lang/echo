@@ -105,8 +105,113 @@ const TOOLS = [
   },
 ];
 
-function buildSearchQuery(text) {
-  let q = String(text || "")
+function extractHtmlBlock(text) {
+  const m = String(text || "").match(/```html\s*\n([\s\S]*?)```/i);
+  return m ? m[1] : null;
+}
+
+// Static checks that catch the most common reasons generated pages are
+// dead on arrival: JS syntax errors, lookups of element ids that do not
+// exist, and games with no wired controls.
+function checkHtmlCode(html) {
+  const issues = [];
+  if (!html || html.length < 100) {
+    issues.push("The HTML file is missing or too short.");
+    return issues;
+  }
+  if (!/<!DOCTYPE html/i.test(html)) issues.push("Missing <!DOCTYPE html>.");
+  if (/TODO|placeholder logic/i.test(html)) {
+    issues.push("Contains placeholder/TODO content.");
+  }
+  const scripts = [];
+  const re = /<script(?![^>]*\bsrc=)[^>]*>([\s\S]*?)<\/script>/gi;
+  let m;
+  while ((m = re.exec(html)) !== null) scripts.push(m[1]);
+  const js = scripts.join("\n");
+  if (js.trim()) {
+    try {
+      new Function(js);
+    } catch (e) {
+      issues.push("JavaScript syntax error: " + e.message);
+    }
+    const ids = new Set();
+    const idRe = /\bid\s*=\s*"([^"]+)"/g;
+    while ((m = idRe.exec(html)) !== null) ids.add(m[1]);
+    const getRe = /getElementById\(\s*["']([^"']+)["']\s*\)/g;
+    const missing = new Set();
+    while ((m = getRe.exec(js)) !== null) {
+      if (!ids.has(m[1])) missing.add(m[1]);
+    }
+    if (missing.size) {
+      issues.push(
+        "JavaScript looks up element ids that do not exist in the HTML: " +
+          Array.from(missing).join(", ") +
+          "."
+      );
+    }
+    if (
+      /<title>[^<]*(game|2048|snake|tetris)/i.test(html) &&
+      js.indexOf("addEventListener") === -1 &&
+      js.indexOf("onclick") === -1
+    ) {
+      issues.push("The game has no event listeners, so its controls cannot work.");
+    }
+  }
+  return issues;
+}
+
+// Echo's long-term mistake memory: short notes about code problems found
+// in earlier generations, stored in Vercel Blob and fed back into later
+// code requests so the same mistakes are not repeated.
+const MISTAKES_PATH = "echo-memory/mistakes.json";
+
+async function loadMistakes() {
+  const token = process.env.BLOB_READ_WRITE_TOKEN;
+  if (!token) return [];
+  try {
+    const listRes = await fetch(
+      "https://blob.vercel-storage.com/?prefix=" +
+        encodeURIComponent(MISTAKES_PATH) +
+        "&limit=1",
+      { headers: { Authorization: "Bearer " + token } }
+    );
+    if (!listRes.ok) return [];
+    const list = await listRes.json();
+    const blob = list && list.blobs && list.blobs[0];
+    if (!blob) return [];
+    const res = await fetch(blob.url + "?t=" + Date.now());
+    if (!res.ok) return [];
+    const data = await res.json();
+    return Array.isArray(data.mistakes) ? data.mistakes.slice(-20) : [];
+  } catch (e) {
+    return [];
+  }
+}
+
+async function recordMistakes(issues) {
+  const token = process.env.BLOB_READ_WRITE_TOKEN;
+  if (!token || !issues.length) return;
+  try {
+    const existing = await loadMistakes();
+    const today = new Date().toISOString().slice(0, 10);
+    for (const issue of issues) {
+      const line = today + ": " + String(issue).slice(0, 200);
+      if (existing.indexOf(line) === -1) existing.push(line);
+    }
+    await fetch("https://blob.vercel-storage.com/" + MISTAKES_PATH, {
+      method: "PUT",
+      headers: {
+        Authorization: "Bearer " + token,
+        "x-add-random-suffix": "0",
+        "x-content-type": "application/json",
+        "x-cache-control-max-age": "0",
+      },
+      body: JSON.stringify({ mistakes: existing.slice(-20) }),
+    });
+  } catch (e) {}
+}
+
+function buildSearchQuery(text) {  let q = String(text || "")
     .replace(/^\s*(найди|поищи|погугли|find|search for|search)\b[:,]?\s*/i, "")
     .replace(/[?!.,;]+$/g, "")
     .trim();
@@ -159,6 +264,7 @@ function systemPrompt(lang) {
     "When the user asks for a website or web page, output one complete, self-contained HTML file in a single ```html code block, with all CSS and JavaScript inline. Always write the website itself (all visible text: headings, menus, buttons, labels, descriptions) in English, even when the request is in another language, unless the user explicitly asks for a different language. Your chat explanation around the code block stays in the user's language. Make every section visible on the page itself: navigation links should scroll to sections, and content must not be hidden behind tabs or accordions unless the user asks for that. Before the code block, write one short sentence saying what you made. After the code block, briefly note what the user can change (texts, prices, colors) and remind them they can press Publish under the code to get a public link, or Update site to refresh an already published page. In generated websites, use clearly marked placeholder contact details such as +1 (555) 000-0000 and 123 Main Street so the owner knows what to replace. If the user asks for real details (for example a real business), search the web for them first.",
     "When the user asks for other code, put it in a fenced code block with the language name, and add a brief explanation of how it works.",
     "Code quality rules for everything you generate: produce complete working code, never placeholder or TODO logic. Before finishing, mentally run through the logic: every function you call must be defined, every button and control must be wired to a handler, every variable must exist, and there must be no syntax errors. For games, always include a short how-to-play line, a score display, a restart button, keyboard controls AND touch/swipe controls, and clear win and lose states; implement the core rules exactly (for example, in 2048 equal tiles merge only once per move, a new tile appears after each valid move, the score grows by merged values, and the game ends when no moves remain).",
+    "When the user asks for a chat, messenger, or multiplayer feature, use this built-in relay API, which really delivers messages between devices: send with POST https://echo-lilac-iota.vercel.app/api/room and JSON body {room, name, type: 'msg', text}; also POST type 'join' when entering a room and type 'leave' when leaving. Receive with GET https://echo-lilac-iota.vercel.app/api/room?room=CODE&since=TIMESTAMP, which returns {messages: [{id, type, name, text, ts}]}. Poll every 2 seconds, dedupe by id, and show join/leave entries as small system lines. Room codes are 8 characters (A-Z, 0-9): generate a random code for a new chat, show it big with a copy button, and let the other person join by pasting the code or opening a ?room=CODE link. Never build chat on localStorage alone: it cannot reach other devices.",
   ].join("\n\n");
 }
 
@@ -1030,6 +1136,33 @@ module.exports = async function handler(req, res) {
   const userLang = detectLang(lastUserText);
   const working = [{ role: "system", content: systemPrompt(userLang) }].concat(history);
 
+  const facts = Array.isArray(body.facts)
+    ? body.facts
+        .filter(function (f) {
+          return typeof f === "string" && f.trim();
+        })
+        .slice(-20)
+    : [];
+  if (facts.length) {
+    working.push({
+      role: "system",
+      content:
+        "Known facts about this user, remembered from earlier chats:\n" +
+        facts
+          .map(function (f) {
+            return "- " + f.slice(0, 200);
+          })
+          .join("\n") +
+        "\nUse them naturally when relevant.",
+    });
+  }
+
+  const codeIntent =
+    /(сделай|создай|напиши|make|create|build|write|generate)[^.!?\n]{0,80}(сайт|игру|страниц|website|site|game|page|app|приложени|калькулятор|чат|мессенджер|messenger|html|код)/i.test(
+      lastUserText
+    );
+  let pendingAnswer = null;
+
   const controller = new AbortController();
   let finished = false;
   res.on("close", function () {
@@ -1060,6 +1193,20 @@ module.exports = async function handler(req, res) {
   function onDelta(delta) {
     sentAny = true;
     sendEvent({ delta: delta });
+  }
+  function sendChunked(text) {
+    sendEvent({ status: null });
+    let rest = text;
+    while (rest.length > 0) {
+      let cut = Math.min(rest.length, 220);
+      if (cut < rest.length) {
+        const space = rest.lastIndexOf(" ", cut);
+        if (space > 60) cut = space + 1;
+      }
+      sendEvent({ delta: rest.slice(0, cut) });
+      rest = rest.slice(cut);
+    }
+    sentAny = true;
   }
   function roundSignal() {
     const remaining = DEADLINE_MS - (Date.now() - startedAt);
@@ -1108,13 +1255,34 @@ module.exports = async function handler(req, res) {
     // Round 0 streams, so plain chat feels instant. If the model calls
     // tools, switch to non-streaming rounds: fully-formed tool calls and
     // final answers are more reliable with long tool results.
+    // For code requests the answer is buffered instead, so the generated
+    // code can be checked (and repaired) before the user sees it.
+    if (codeIntent) {
+      const mistakes = await loadMistakes();
+      if (mistakes.length) {
+        working.push({
+          role: "system",
+          content:
+            "Mistakes from your previous code attempts. Do not repeat them:\n" +
+            mistakes
+              .map(function (m) {
+                return "- " + m;
+              })
+              .join("\n"),
+        });
+      }
+      sendEvent({ status: "Writing the code..." });
+    }
     const first = await runRoundWithFallback(
       apiKey,
       working,
       "auto",
       roundSignal,
-      onDelta
+      codeIntent ? function () {} : onDelta
     );
+    if (codeIntent && !first.toolCalls.length) {
+      pendingAnswer = first.content || "";
+    }
 
     if (first.toolCalls.length) {
       let searchCount = 0;
@@ -1157,18 +1325,11 @@ module.exports = async function handler(req, res) {
       await runToolCalls(first.toolCalls, "0", first.content);
 
       function sendAnswer(text) {
-        sendEvent({ status: null });
-        let rest = text;
-        while (rest.length > 0) {
-          let cut = Math.min(rest.length, 220);
-          if (cut < rest.length) {
-            const space = rest.lastIndexOf(" ", cut);
-            if (space > 60) cut = space + 1;
-          }
-          sendEvent({ delta: rest.slice(0, cut) });
-          rest = rest.slice(cut);
+        if (codeIntent) {
+          pendingAnswer = text;
+          return;
         }
-        sentAny = true;
+        sendChunked(text);
       }
 
       let answer = "";
@@ -1229,6 +1390,46 @@ module.exports = async function handler(req, res) {
       }
 
       if (answer) sendAnswer(answer);
+    }
+
+    if (codeIntent && pendingAnswer) {
+      const htmlBlock = extractHtmlBlock(pendingAnswer);
+      if (htmlBlock) {
+        const issues = checkHtmlCode(htmlBlock);
+        if (issues.length) {
+          sendEvent({ status: "Checking and fixing the code..." });
+          await recordMistakes(issues);
+          try {
+            const repairMessages = [
+              { role: "system", content: systemPrompt(userLang) },
+              {
+                role: "user",
+                content:
+                  "Here is an HTML file you generated. It has these problems:\n- " +
+                  issues.join("\n- ") +
+                  "\n\nReturn the complete corrected HTML file in a single ```html code block, with one short sentence before it. Fix every problem: every getElementById id must exist in the HTML, all buttons and controls must be wired to handlers, and the JavaScript must run without errors.\n\n```html\n" +
+                  htmlBlock +
+                  "\n```",
+              },
+            ];
+            const repaired = await callGroqWithFallback(
+              apiKey,
+              repairMessages,
+              roundSignal
+            );
+            const repairedHtml = extractHtmlBlock(repaired.content);
+            if (repairedHtml && repairedHtml.length > 100) {
+              pendingAnswer = pendingAnswer.replace(htmlBlock, repairedHtml);
+              const issues2 = checkHtmlCode(repairedHtml);
+              if (issues2.length) await recordMistakes(issues2);
+            }
+          } catch (e) {
+            if (e && e.name === "AbortError" && controller.signal.aborted) throw e;
+          }
+          sendEvent({ status: null });
+        }
+      }
+      sendChunked(pendingAnswer);
     }
 
     if (!sentAny && lastToolResult) {
