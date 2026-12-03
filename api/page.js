@@ -1,22 +1,33 @@
 // Echo published-page server (Vercel serverless function).
 // Serves pages stored by api/publish.js at /p/<id> (see vercel.json rewrite).
+// Pages live in the echo GitHub repository under data/pages/ and are read
+// through the GitHub Contents API (token from the GITHUB_TOKEN env var).
 
-const BLOB_API = "https://blob.vercel-storage.com";
+const GH_REPO = process.env.GITHUB_REPO || "getyoursite01-lang/echo";
+const GH_BRANCH = process.env.GITHUB_BRANCH || "main";
 
-function blobBase() {
-  const id = process.env.BLOB_STORE_ID;
-  return id
-    ? "https://" + String(id).toLowerCase() + ".public.blob.vercel-storage.com"
-    : null;
-}
-
-async function blobReadText(pathname) {
-  const base = blobBase();
-  if (!base) return null;
+async function ghReadText(path) {
+  const token = process.env.GITHUB_TOKEN || "";
+  if (!token) return null;
   try {
-    const res = await fetch(base + "/" + pathname + "?t=" + Date.now());
+    const url =
+      "https://api.github.com/repos/" +
+      GH_REPO +
+      "/contents/" +
+      path.split("/").map(encodeURIComponent).join("/") +
+      "?ref=" +
+      encodeURIComponent(GH_BRANCH);
+    const res = await fetch(url, {
+      headers: {
+        Authorization: "Bearer " + token,
+        Accept: "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "echo-storage",
+      },
+    });
     if (!res.ok) return null;
-    return await res.text();
+    const data = await res.json();
+    return Buffer.from(String(data.content || "").replace(/\n/g, ""), "base64").toString("utf8");
   } catch (e) {
     return null;
   }
@@ -51,12 +62,12 @@ function notFound(res) {
 
 module.exports = async function handler(req, res) {
   const id = String((req.query && req.query.id) || "");
-  if (!/^[a-z0-9]{4,16}$/.test(id) || !process.env.BLOB_READ_WRITE_TOKEN) {
+  if (!/^[a-z0-9]{4,16}$/.test(id) || !process.env.GITHUB_TOKEN) {
     notFound(res);
     return;
   }
   try {
-    const html = await blobReadText("pages/" + id + ".html");
+    const html = await ghReadText("data/pages/" + id + ".html");
     if (!html) {
       notFound(res);
       return;
