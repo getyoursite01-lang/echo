@@ -1,5 +1,8 @@
 // Echo publish API (Vercel serverless function).
-// Stores published HTML pages in Vercel Blob storage.
+// Stores published HTML pages in the echo GitHub repository under data/pages/
+// (GitHub Contents API; token from the GITHUB_TOKEN env var). Replaced the
+// Vercel Blob storage on 2026-12-02 after the Blob Hobby operations limit
+// blocked the store until 2027-01-01.
 //   POST   { html, title? }            -> create a page, returns { id, url, token }
 //   POST   { html, id, token, title? } -> update an existing page
 //   DELETE { id, token }               -> delete a page
@@ -7,8 +10,10 @@
 
 const crypto = require("crypto");
 
-const BLOB_API = "https://blob.vercel-storage.com";
 const MAX_HTML_CHARS = 300000;
+const GH_REPO = process.env.GITHUB_REPO || "getyoursite01-lang/echo";
+const GH_BRANCH = process.env.GITHUB_BRANCH || "main";
+const DATA_PREFIX = "data/";
 
 const createLog = new Map(); // ip -> [timestamps], best-effort rate limit
 
@@ -33,58 +38,90 @@ function setCors(req, res) {
   }
 }
 
-function blobToken() {
-  return process.env.BLOB_READ_WRITE_TOKEN || "";
+function ghToken() {
+  return process.env.GITHUB_TOKEN || "";
 }
 
-function blobHeaders(extra) {
+function ghHeaders(extra) {
   return Object.assign(
     {
-      Authorization: "Bearer " + blobToken(),
-      "x-api-version": "7",
+      Authorization: "Bearer " + ghToken(),
+      Accept: "application/vnd.github+json",
+      "X-GitHub-Api-Version": "2022-11-28",
+      "User-Agent": "echo-storage",
     },
     extra || {}
   );
 }
 
-async function blobPut(pathname, body, contentType) {
-  const res = await fetch(BLOB_API + "/" + pathname, {
-    method: "PUT",
-    headers: blobHeaders({
-      "x-content-type": contentType,
-      "x-add-random-suffix": "0",
-      "x-allow-overwrite": "1",
-      "x-cache-control-max-age": "60",
-    }),
-    body: body,
+function ghContentsUrl(path) {
+  return (
+    "https://api.github.com/repos/" +
+    GH_REPO +
+    "/contents/" +
+    path.split("/").map(encodeURIComponent).join("/")
+  );
+}
+
+async function ghGetFile(path) {
+  const res = await fetch(ghContentsUrl(path) + "?ref=" + encodeURIComponent(GH_BRANCH), {
+    headers: ghHeaders(),
   });
-  if (!res.ok) {
-    throw new Error("Blob put failed with status " + res.status);
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error("GitHub get failed with status " + res.status);
+  const data = await res.json();
+  const text = Buffer.from(String(data.content || "").replace(/\n/g, ""), "base64").toString("utf8");
+  return { sha: data.sha, text: text };
+}
+
+async function ghPutFile(path, text, message) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const cur = await ghGetFile(path).catch(function () {
+      return null;
+    });
+    const payload = {
+      message: message,
+      content: Buffer.from(text, "utf8").toString("base64"),
+      branch: GH_BRANCH,
+    };
+    if (cur && cur.sha) payload.sha = cur.sha;
+    const res = await fetch(ghContentsUrl(path), {
+      method: "PUT",
+      headers: ghHeaders({ "Content-Type": "application/json" }),
+      body: JSON.stringify(payload),
+    });
+    if (res.ok) return true;
+    if (res.status !== 409 && res.status !== 422) {
+      throw new Error("GitHub put failed with status " + res.status);
+    }
   }
-  return res.json();
+  throw new Error("GitHub put conflict");
 }
 
-function blobBase() {
-  const id = process.env.BLOB_STORE_ID;
-  return id
-    ? "https://" + String(id).toLowerCase() + ".public.blob.vercel-storage.com"
-    : null;
+async function ghDeleteFile(path, message) {
+  const cur = await ghGetFile(path).catch(function () {
+    return null;
+  });
+  if (!cur) return true;
+  const res = await fetch(ghContentsUrl(path), {
+    method: "DELETE",
+    headers: ghHeaders({ "Content-Type": "application/json" }),
+    body: JSON.stringify({ message: message, sha: cur.sha, branch: GH_BRANCH }),
+  });
+  return res.ok || res.status === 404;
 }
 
-async function blobReadText(pathname) {
-  const base = blobBase();
-  if (!base) return null;
+async function ghReadText(path) {
   try {
-    const res = await fetch(base + "/" + pathname + "?t=" + Date.now());
-    if (!res.ok) return null;
-    return await res.text();
+    const file = await ghGetFile(path);
+    return file ? file.text : null;
   } catch (e) {
     return null;
   }
 }
 
-async function blobGetJson(pathname) {
-  const text = await blobReadText(pathname);
+async function ghGetJson(path) {
+  const text = await ghReadText(path);
   if (!text) return null;
   try {
     return JSON.parse(text);
@@ -93,13 +130,12 @@ async function blobGetJson(pathname) {
   }
 }
 
-async function blobDelete(urls) {
-  if (!urls.length) return;
-  await fetch(BLOB_API + "/delete", {
-    method: "POST",
-    headers: blobHeaders({ "Content-Type": "application/json" }),
-    body: JSON.stringify({ urls: urls }),
-  });
+function pageHtmlPath(id) {
+  return DATA_PREFIX + "pages/" + id + ".html";
+}
+
+function pageMetaPath(id) {
+  return DATA_PREFIX + "pages/" + id + ".json";
 }
 
 function randomId() {
@@ -141,7 +177,7 @@ module.exports = async function handler(req, res) {
     return;
   }
 
-  if (!blobToken()) {
+  if (!ghToken()) {
     res.status(500).json({ error: "Publishing is not configured yet (storage missing)." });
     return;
   }
@@ -165,16 +201,13 @@ module.exports = async function handler(req, res) {
         res.status(400).json({ error: "Missing page id or token." });
         return;
       }
-      const meta = await blobGetJson("pages/" + id + ".json");
+      const meta = await ghGetJson(pageMetaPath(id));
       if (!meta || meta.tokenHash !== hashToken(token)) {
         res.status(403).json({ error: "Wrong token for this page." });
         return;
       }
-      const base = blobBase();
-      const urls = base
-        ? [base + "/pages/" + id + ".html", base + "/pages/" + id + ".json"]
-        : [];
-      await blobDelete(urls);
+      await ghDeleteFile(pageHtmlPath(id), "Echo: delete page " + id);
+      await ghDeleteFile(pageMetaPath(id), "Echo: delete page meta " + id);
       res.status(200).json({ ok: true });
       return;
     }
@@ -204,15 +237,15 @@ module.exports = async function handler(req, res) {
         res.status(400).json({ error: "Invalid page id." });
         return;
       }
-      const meta = await blobGetJson("pages/" + id + ".json");
+      const meta = await ghGetJson(pageMetaPath(id));
       if (!meta || meta.tokenHash !== hashToken(token)) {
         res.status(403).json({ error: "Wrong token for this page." });
         return;
       }
-      await blobPut("pages/" + id + ".html", html, "text/html; charset=utf-8");
+      await ghPutFile(pageHtmlPath(id), html, "Echo: update page " + id);
       meta.updatedAt = new Date().toISOString();
       if (title) meta.title = title;
-      await blobPut("pages/" + id + ".json", JSON.stringify(meta), "application/json");
+      await ghPutFile(pageMetaPath(id), JSON.stringify(meta), "Echo: update page meta " + id);
       res.status(200).json({ ok: true, id: id, url: publicUrl(req, id) });
       return;
     }
@@ -228,7 +261,7 @@ module.exports = async function handler(req, res) {
 
     let newId = randomId();
     for (let attempt = 0; attempt < 5; attempt++) {
-      const existing = await blobReadText("pages/" + newId + ".json");
+      const existing = await ghReadText(pageMetaPath(newId));
       if (!existing) break;
       newId = randomId();
     }
@@ -239,8 +272,8 @@ module.exports = async function handler(req, res) {
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     };
-    await blobPut("pages/" + newId + ".html", html, "text/html; charset=utf-8");
-    await blobPut("pages/" + newId + ".json", JSON.stringify(meta), "application/json");
+    await ghPutFile(pageHtmlPath(newId), html, "Echo: publish page " + newId);
+    await ghPutFile(pageMetaPath(newId), JSON.stringify(meta), "Echo: publish page meta " + newId);
     res.status(200).json({ ok: true, id: newId, url: publicUrl(req, newId), token: newToken });
   } catch (err) {
     res.status(502).json({ error: "Publishing failed. Please try again in a moment." });
