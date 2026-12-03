@@ -1,0 +1,316 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Code Chat</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, "Segoe UI", Roboto, Arial, sans-serif; background: #0f172a; color: #e2e8f0; min-height: 100vh; display: flex; flex-direction: column; }
+  header { background: #1e293b; padding: 14px 16px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  header h1 { font-size: 20px; }
+  #status { font-size: 13px; color: #94a3b8; }
+  #status.on { color: #4ade80; }
+  main { flex: 1; display: flex; flex-direction: column; max-width: 720px; width: 100%; margin: 0 auto; padding: 16px; }
+  .card { background: #1e293b; border-radius: 14px; padding: 20px; margin-bottom: 16px; }
+  label { display: block; font-size: 14px; color: #94a3b8; margin-bottom: 6px; }
+  input[type="text"] { width: 100%; padding: 12px; border-radius: 10px; border: 1px solid #334155; background: #0f172a; color: #e2e8f0; font-size: 16px; margin-bottom: 12px; }
+  button { background: #2563eb; color: #fff; border: none; border-radius: 10px; padding: 12px 18px; font-size: 16px; cursor: pointer; }
+  button:active { transform: scale(0.98); }
+  button.ghost { background: #334155; }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; }
+  .row > * { flex: 1; }
+  #codeBox { display: none; text-align: center; }
+  #bigCode { font-size: 40px; letter-spacing: 6px; font-weight: 700; color: #60a5fa; margin: 10px 0; }
+  #chatView { display: none; flex: 1; flex-direction: column; }
+  #roomBar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+  #roomBar .code { font-weight: 700; color: #60a5fa; letter-spacing: 2px; }
+  #messages { flex: 1; overflow-y: auto; background: #1e293b; border-radius: 14px; padding: 14px; min-height: 240px; max-height: 55vh; }
+  .msg { margin-bottom: 10px; max-width: 85%; padding: 9px 12px; border-radius: 14px; background: #334155; word-wrap: break-word; }
+  .msg.me { background: #2563eb; margin-left: auto; }
+  .msg .who { font-size: 12px; color: #bfdbfe; margin-bottom: 2px; }
+  .msg.me .who { color: #dbeafe; }
+  .sys { text-align: center; color: #94a3b8; font-size: 13px; margin: 8px 0; }
+  #sendRow { display: flex; gap: 10px; margin-top: 12px; }
+  #sendRow input { flex: 1; margin-bottom: 0; }
+  .note { font-size: 13px; color: #94a3b8; margin-top: 10px; line-height: 1.5; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Code Chat</h1>
+  <span id="status">Not connected</span>
+</header>
+<main>
+  <div id="homeView">
+    <div class="card">
+      <label for="nameInput">Your name</label>
+      <input type="text" id="nameInput" placeholder="e.g. Dan" maxlength="24">
+      <div class="row">
+        <button id="createBtn">Create new chat</button>
+      </div>
+      <div id="codeBox">
+        <p class="note">Your chat code. Send it to your friend:</p>
+        <div id="bigCode"></div>
+        <div class="row">
+          <button id="copyCodeBtn" class="ghost">Copy code</button>
+          <button id="copyLinkBtn" class="ghost">Copy invite link</button>
+        </div>
+      </div>
+    </div>
+    <div class="card">
+      <label for="joinInput">Have a code? Paste it here</label>
+      <input type="text" id="joinInput" placeholder="e.g. K7QX2M9A" maxlength="12" style="text-transform:uppercase">
+      <button id="joinBtn">Join chat</button>
+      <p class="note">Works between different devices: one person creates a chat and shares the code, the other pastes the code (or opens the invite link) and you can chat. Messages appear within a couple of seconds, and recent history loads when you join. Anyone with the code can join, so share it only with people you trust.</p>
+    </div>
+  </div>
+
+  <div id="chatView">
+    <div id="roomBar">
+      <span>Room: <span class="code" id="roomCodeLabel"></span></span>
+      <button id="copyLinkBtn2" class="ghost">Copy invite link</button>
+      <button id="leaveBtn" class="ghost">Leave</button>
+    </div>
+    <div id="messages"></div>
+    <div id="sendRow">
+      <input type="text" id="msgInput" placeholder="Type a message" maxlength="500">
+      <button id="sendBtn">Send</button>
+    </div>
+  </div>
+</main>
+
+<script>
+(function () {
+  var API = "https://echo-lilac-iota.vercel.app/api/room";
+  var room = null;
+  var myName = "";
+  var lastTs = 0;
+  var seen = {};
+  var pollTimer = null;
+  var failures = 0;
+
+  var statusEl = document.getElementById("status");
+  var homeView = document.getElementById("homeView");
+  var chatView = document.getElementById("chatView");
+  var messagesEl = document.getElementById("messages");
+  var nameInput = document.getElementById("nameInput");
+  var joinInput = document.getElementById("joinInput");
+  var msgInput = document.getElementById("msgInput");
+
+  try {
+    var savedName = localStorage.getItem("codechat-name");
+    if (savedName) nameInput.value = savedName;
+  } catch (e) {}
+
+  function setStatus(text, on) {
+    statusEl.textContent = text;
+    statusEl.className = on ? "on" : "";
+  }
+
+  function makeCode() {
+    var chars = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+    var code = "";
+    for (var i = 0; i < 8; i++) {
+      code += chars[Math.floor(Math.random() * chars.length)];
+    }
+    return code;
+  }
+
+  function addSystem(text) {
+    var div = document.createElement("div");
+    div.className = "sys";
+    div.textContent = text;
+    messagesEl.appendChild(div);
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+  }
+
+  function addMessage(name, text, mine) {
+    var div = document.createElement("div");
+    div.className = "msg" + (mine ? " me" : "");
+    var who = document.createElement("div");
+    who.className = "who";
+    who.textContent = name;
+    var body = document.createElement("div");
+    body.textContent = text;
+    div.appendChild(who);
+    div.appendChild(body);
+    messagesEl.appendChild(div);
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+  }
+
+  function showMessage(m) {
+    if (!m || seen[m.id]) return;
+    seen[m.id] = true;
+    if (m.ts > lastTs) lastTs = m.ts;
+    if (m.type === "join") {
+      addSystem(m.name + " joined");
+    } else if (m.type === "leave") {
+      addSystem(m.name + " left");
+    } else {
+      addMessage(m.name, m.text, m.name === myName && m.mine === true);
+    }
+  }
+
+  function post(payload) {
+    return fetch(API, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    }).then(function (res) {
+      if (!res.ok) throw new Error("post failed");
+      return res.json();
+    });
+  }
+
+  function poll() {
+    if (!room) return;
+    fetch(API + "?room=" + encodeURIComponent(room) + "&since=" + lastTs, { cache: "no-store" })
+      .then(function (res) {
+        if (!res.ok) throw new Error("poll failed");
+        return res.json();
+      })
+      .then(function (data) {
+        failures = 0;
+        setStatus("Connected", true);
+        (data.messages || []).forEach(function (m) {
+          if (m.name === myName) m.mine = m.mine === true;
+          showMessage(m);
+        });
+      })
+      .catch(function () {
+        failures++;
+        setStatus("Reconnecting...", false);
+      })
+      .then(function () {
+        if (room) {
+          pollTimer = setTimeout(poll, failures > 2 ? 5000 : 2000);
+        }
+      });
+  }
+
+  function enterRoom(code) {
+    myName = (nameInput.value || "").trim() || "Guest";
+    try { localStorage.setItem("codechat-name", myName); } catch (e) {}
+    room = code.toUpperCase().replace(/[^A-Z0-9]/g, "");
+    if (!room) return;
+    document.getElementById("roomCodeLabel").textContent = room;
+    homeView.style.display = "none";
+    chatView.style.display = "flex";
+    messagesEl.innerHTML = "";
+    seen = {};
+    lastTs = 0;
+    failures = 0;
+    try {
+      var url = new URL(window.location.href);
+      url.searchParams.set("room", room);
+      history.replaceState(null, "", url.toString());
+    } catch (e) {}
+    setStatus("Connecting...", false);
+    post({ room: room, name: myName, type: "join", text: "" }).catch(function () {});
+    poll();
+    msgInput.focus();
+  }
+
+  function leaveRoom() {
+    if (room) {
+      post({ room: room, name: myName, type: "leave", text: "" }).catch(function () {});
+    }
+    room = null;
+    if (pollTimer) clearTimeout(pollTimer);
+    chatView.style.display = "none";
+    homeView.style.display = "block";
+    setStatus("Not connected", false);
+    try {
+      var url = new URL(window.location.href);
+      url.searchParams.delete("room");
+      history.replaceState(null, "", url.toString());
+    } catch (e) {}
+  }
+
+  function inviteLink() {
+    var url = new URL(window.location.href);
+    url.searchParams.set("room", room || "");
+    return url.toString();
+  }
+
+  function copyText(text, btn) {
+    function done() {
+      var old = btn.textContent;
+      btn.textContent = "Copied!";
+      setTimeout(function () { btn.textContent = old; }, 1500);
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done, function () { fallback(); });
+    } else {
+      fallback();
+    }
+    function fallback() {
+      var ta = document.createElement("textarea");
+      ta.value = text;
+      document.body.appendChild(ta);
+      ta.select();
+      try { document.execCommand("copy"); } catch (e) {}
+      document.body.removeChild(ta);
+      done();
+    }
+  }
+
+  document.getElementById("createBtn").addEventListener("click", function () {
+    var code = makeCode();
+    document.getElementById("bigCode").textContent = code;
+    document.getElementById("codeBox").style.display = "block";
+    joinInput.value = code;
+    enterRoom(code);
+  });
+
+  document.getElementById("joinBtn").addEventListener("click", function () {
+    var code = (joinInput.value || "").trim();
+    if (!code) { joinInput.focus(); return; }
+    enterRoom(code);
+  });
+
+  document.getElementById("copyCodeBtn").addEventListener("click", function () {
+    copyText(document.getElementById("bigCode").textContent, this);
+  });
+  document.getElementById("copyLinkBtn").addEventListener("click", function () {
+    copyText(inviteLink(), this);
+  });
+  document.getElementById("copyLinkBtn2").addEventListener("click", function () {
+    copyText(inviteLink(), this);
+  });
+  document.getElementById("leaveBtn").addEventListener("click", leaveRoom);
+
+  function sendMessage() {
+    var text = (msgInput.value || "").trim();
+    if (!text || !room) return;
+    msgInput.value = "";
+    post({ room: room, name: myName, type: "msg", text: text })
+      .then(function (data) {
+        if (data && data.message) {
+          data.message.mine = true;
+          showMessage(data.message);
+        }
+      })
+      .catch(function () {
+        addSystem("Message failed to send. Check your connection.");
+      });
+    msgInput.focus();
+  }
+  document.getElementById("sendBtn").addEventListener("click", sendMessage);
+  msgInput.addEventListener("keydown", function (e) {
+    if (e.key === "Enter") sendMessage();
+  });
+
+  try {
+    var params = new URLSearchParams(window.location.search);
+    var roomParam = params.get("room");
+    if (roomParam) {
+      joinInput.value = roomParam.toUpperCase();
+      joinInput.scrollIntoView();
+    }
+  } catch (e) {}
+})();
+</script>
+</body>
+</html>
