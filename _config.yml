@@ -1,0 +1,5 @@
+# GitHub Pages: keep Echo's runtime data (published pages, chat rooms,
+# mistake memory) out of the public site build. The Vercel functions read
+# and write these files through the GitHub API instead.
+exclude:
+  - data
