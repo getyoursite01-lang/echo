@@ -3,25 +3,23 @@
 
 const BLOB_API = "https://blob.vercel-storage.com";
 
-function blobHeaders() {
-  return {
-    Authorization: "Bearer " + (process.env.BLOB_READ_WRITE_TOKEN || ""),
-    "x-api-version": "7",
-  };
+function blobBase() {
+  const id = process.env.BLOB_STORE_ID;
+  return id
+    ? "https://" + String(id).toLowerCase() + ".public.blob.vercel-storage.com"
+    : null;
 }
 
-async function blobFind(pathname) {
-  const res = await fetch(
-    BLOB_API + "?prefix=" + encodeURIComponent(pathname),
-    { headers: blobHeaders() }
-  );
-  if (!res.ok) return null;
-  const data = await res.json();
-  const blobs = (data && data.blobs) || [];
-  for (const b of blobs) {
-    if (b.pathname === pathname) return b;
+async function blobReadText(pathname) {
+  const base = blobBase();
+  if (!base) return null;
+  try {
+    const res = await fetch(base + "/" + pathname + "?t=" + Date.now());
+    if (!res.ok) return null;
+    return await res.text();
+  } catch (e) {
+    return null;
   }
-  return null;
 }
 
 function addBadge(html) {
@@ -58,17 +56,11 @@ module.exports = async function handler(req, res) {
     return;
   }
   try {
-    const blob = await blobFind("pages/" + id + ".html");
-    if (!blob) {
+    const html = await blobReadText("pages/" + id + ".html");
+    if (!html) {
       notFound(res);
       return;
     }
-    const pageRes = await fetch(blob.url);
-    if (!pageRes.ok) {
-      notFound(res);
-      return;
-    }
-    const html = await pageRes.text();
     res.setHeader("Content-Type", "text/html; charset=utf-8");
     res.setHeader("X-Robots-Tag", "noindex");
     res.setHeader("Cache-Control", "public, max-age=60");

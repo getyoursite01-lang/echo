@@ -36,18 +36,19 @@ function roomPath(room) {
   return "rooms/" + room + ".json";
 }
 
+function blobBase() {
+  const id = process.env.BLOB_STORE_ID;
+  return id
+    ? "https://" + String(id).toLowerCase() + ".public.blob.vercel-storage.com"
+    : null;
+}
+
 async function readRoom(room, token) {
-  const listRes = await fetch(
-    BLOB_API + "/?prefix=" + encodeURIComponent(roomPath(room)) + "&limit=1",
-    { headers: { Authorization: "Bearer " + token } }
-  );
-  if (!listRes.ok) return { messages: [] };
-  const list = await listRes.json();
-  const blob = list && list.blobs && list.blobs[0];
-  if (!blob) return { messages: [] };
-  const res = await fetch(blob.url + "?t=" + Date.now());
-  if (!res.ok) return { messages: [] };
+  const base = blobBase();
+  if (!base) return { messages: [] };
   try {
+    const res = await fetch(base + "/" + roomPath(room) + "?t=" + Date.now());
+    if (!res.ok) return { messages: [] };
     const data = await res.json();
     return { messages: Array.isArray(data.messages) ? data.messages : [] };
   } catch (e) {

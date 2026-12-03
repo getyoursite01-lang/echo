@@ -221,6 +221,11 @@ function checkHtmlCode(html) {
           "Messenger does not read a ?room=CODE invite link (URLSearchParams/location.search missing)."
         );
       }
+      if (js.indexOf("https://echo-lilac-iota.vercel.app/api/room") === -1) {
+        issues.push(
+          "Messenger must call the relay at the exact absolute URL https://echo-lilac-iota.vercel.app/api/room (relative or location.origin-built URLs break in Preview and on shared links)."
+        );
+      }
     }
   }
   return issues;
@@ -447,20 +452,12 @@ function runtimeTest(html) {
 const MISTAKES_PATH = "echo-memory/mistakes.json";
 
 async function loadMistakes() {
-  const token = process.env.BLOB_READ_WRITE_TOKEN;
-  if (!token) return [];
+  const storeId = process.env.BLOB_STORE_ID;
+  if (!storeId) return [];
   try {
-    const listRes = await fetch(
-      "https://blob.vercel-storage.com/?prefix=" +
-        encodeURIComponent(MISTAKES_PATH) +
-        "&limit=1",
-      { headers: { Authorization: "Bearer " + token } }
-    );
-    if (!listRes.ok) return [];
-    const list = await listRes.json();
-    const blob = list && list.blobs && list.blobs[0];
-    if (!blob) return [];
-    const res = await fetch(blob.url + "?t=" + Date.now());
+    const base =
+      "https://" + String(storeId).toLowerCase() + ".public.blob.vercel-storage.com";
+    const res = await fetch(base + "/" + MISTAKES_PATH + "?t=" + Date.now());
     if (!res.ok) return [];
     const data = await res.json();
     return Array.isArray(data.mistakes) ? data.mistakes.slice(-20) : [];
@@ -1514,6 +1511,36 @@ module.exports = async function handler(req, res) {
 
   let sentAny = false;
   let lastToolResult = "";
+
+  // Last-resort answer from tool results: always try to compose a real
+  // answer in the user's language; only if that fails, present the raw
+  // results under a localized header (never an English dump to a
+  // Russian question).
+  async function composeFromResults() {
+    const header =
+      userLang === "Russian" ? "Нашёл вот что:\n\n" : "Here is what I found:\n\n";
+    try {
+      const composed = await callGroqWithFallback(
+        apiKey,
+        [
+          { role: "system", content: systemPrompt(userLang) },
+          {
+            role: "user",
+            content:
+              "Answer the user's question using ONLY the information below. Write in " +
+              userLang +
+              ". Name the businesses and prices you found and cite sources with markdown links. If prices are not listed, say which businesses you checked and that their prices are not published online. Do not dump the raw results.\n\n" +
+              lastToolResult.slice(0, 4000),
+          },
+        ],
+        AbortSignal.timeout(20000)
+      );
+      if (composed.content && composed.content.trim()) {
+        return composed.content;
+      }
+    } catch (e) {}
+    return header + lastToolResult.slice(0, 2000);
+  }
   const startedAt = Date.now();
   function onDelta(delta) {
     sentAny = true;
@@ -1847,9 +1874,7 @@ module.exports = async function handler(req, res) {
     }
 
     if (!sentAny && lastToolResult) {
-      sendEvent({
-        delta: "Here is what I found:\n\n" + lastToolResult.slice(0, 2000),
-      });
+      sendEvent({ delta: await composeFromResults() });
       sentAny = true;
     }
     if (!sentAny) {
@@ -1879,9 +1904,7 @@ module.exports = async function handler(req, res) {
       console.error("[echo] stream failed, status=" + (err && err.status ? err.status : "none"));
       try {
         if (!sentAny && lastToolResult) {
-          sendEvent({
-            delta: "Here is what I found:\n\n" + lastToolResult.slice(0, 2000),
-          });
+          sendEvent({ delta: await composeFromResults() });
           sentAny = true;
         }
         if (!sentAny) {

@@ -64,27 +64,30 @@ async function blobPut(pathname, body, contentType) {
   return res.json();
 }
 
-async function blobFind(pathname) {
-  const res = await fetch(
-    BLOB_API + "?prefix=" + encodeURIComponent(pathname),
-    { headers: blobHeaders() }
-  );
-  if (!res.ok) throw new Error("Blob list failed with status " + res.status);
-  const data = await res.json();
-  const blobs = (data && data.blobs) || [];
-  for (const b of blobs) {
-    if (b.pathname === pathname) return b;
+function blobBase() {
+  const id = process.env.BLOB_STORE_ID;
+  return id
+    ? "https://" + String(id).toLowerCase() + ".public.blob.vercel-storage.com"
+    : null;
+}
+
+async function blobReadText(pathname) {
+  const base = blobBase();
+  if (!base) return null;
+  try {
+    const res = await fetch(base + "/" + pathname + "?t=" + Date.now());
+    if (!res.ok) return null;
+    return await res.text();
+  } catch (e) {
+    return null;
   }
-  return null;
 }
 
 async function blobGetJson(pathname) {
-  const blob = await blobFind(pathname);
-  if (!blob) return null;
-  const res = await fetch(blob.url + "?v=" + Date.now());
-  if (!res.ok) return null;
+  const text = await blobReadText(pathname);
+  if (!text) return null;
   try {
-    return await res.json();
+    return JSON.parse(text);
   } catch (e) {
     return null;
   }
@@ -167,11 +170,10 @@ module.exports = async function handler(req, res) {
         res.status(403).json({ error: "Wrong token for this page." });
         return;
       }
-      const urls = [];
-      const htmlBlob = await blobFind("pages/" + id + ".html");
-      const metaBlob = await blobFind("pages/" + id + ".json");
-      if (htmlBlob) urls.push(htmlBlob.url);
-      if (metaBlob) urls.push(metaBlob.url);
+      const base = blobBase();
+      const urls = base
+        ? [base + "/pages/" + id + ".html", base + "/pages/" + id + ".json"]
+        : [];
       await blobDelete(urls);
       res.status(200).json({ ok: true });
       return;
@@ -226,7 +228,7 @@ module.exports = async function handler(req, res) {
 
     let newId = randomId();
     for (let attempt = 0; attempt < 5; attempt++) {
-      const existing = await blobFind("pages/" + newId + ".json");
+      const existing = await blobReadText("pages/" + newId + ".json");
       if (!existing) break;
       newId = randomId();
     }
