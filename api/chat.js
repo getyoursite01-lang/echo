@@ -371,22 +371,50 @@ async function webSearch(query) {
       const res = await fetch(attempt.url, options);
       if (!res.ok) continue;
       const html = await res.text();
-      const results = attempt
+      let results = attempt
         .parse(html)
         .filter(function (r) {
           return !isSpamResult(r.url);
         });
       if (results.length) {
+        // Prefer results that actually mention the query's key terms;
+        // generic city/entity pages score zero and are dropped when
+        // enough relevant results exist.
+        const keywords = String(query)
+          .toLowerCase()
+          .split(/[^a-z0-9]+/)
+          .filter(function (w) {
+            return w.length > 3;
+          });
+        const scored = results.map(function (r) {
+          const hay = (r.title + " " + r.snippet).toLowerCase();
+          let score = 0;
+          for (const k of keywords) {
+            if (hay.indexOf(k) !== -1) score++;
+          }
+          return { r: r, score: score };
+        });
+        const relevant = scored.filter(function (s) {
+          return s.score >= 2;
+        });
+        if (relevant.length >= 3) {
+          results = relevant.map(function (s) {
+            return s.r;
+          });
+        } else if (relevant.length === 0 && keywords.length >= 2) {
+          // Nothing relevant from this engine; try the next one.
+          continue;
+        }
         return cleanText(
-          "Web search results for \"" + query + "\":\n\n" +
+          "Web search results for \"" + query + "\":\n" +
             results
               .map(function (r, i) {
                 return (
                   i + 1 + ". [" + r.title + "](" + r.url + ")" +
-                  (r.snippet ? "\n   " + r.snippet : "")
+                  (r.snippet ? " — " + r.snippet : "")
                 );
               })
-              .join("\n\n")
+              .join("\n")
         ).slice(0, 2800);
       }
     } catch (e) {
@@ -665,19 +693,20 @@ async function runRoundWithFallback(apiKey, messages, toolChoice, makeSignal, on
 
 // Non-streaming call, used after the first tool call: fully-formed tool
 // calls and final answers are more reliable this way with long tool results.
-async function callGroq(apiKey, model, messages, withTools, signal) {
+// Tools are always included: gpt-oss on Groq rejects requests where the
+// model tries to call a tool but tool_choice is none (HTTP 400
+// tool_use_failed), so "no tools" requests are unsafe after tool use.
+async function callGroq(apiKey, model, messages, signal) {
   const body = {
     model: model,
     messages: messages,
+    tools: TOOLS,
+    tool_choice: "auto",
     max_tokens: 2048,
     temperature: 0.7,
     reasoning_effort: "low",
     stream: false,
   };
-  if (withTools) {
-    body.tools = TOOLS;
-    body.tool_choice = "auto";
-  }
   const res = await fetch(GROQ_URL, {
     method: "POST",
     headers: {
@@ -690,9 +719,33 @@ async function callGroq(apiKey, model, messages, withTools, signal) {
   if (!res.ok) {
     let detail = "";
     try {
-      detail = (await res.text()).slice(0, 300);
+      detail = (await res.text()).slice(0, 600);
     } catch (e) {}
-    console.error("[echo] groq call " + res.status + " " + detail);
+    console.error("[echo] groq call " + res.status + " " + detail.slice(0, 300));
+    // Recover the tool call the model tried to make.
+    try {
+      const parsed = JSON.parse(detail);
+      const failed =
+        parsed && parsed.error ? parsed.error.failed_generation : null;
+      if (failed) {
+        const gen = typeof failed === "string" ? JSON.parse(failed) : failed;
+        if (gen && gen.name) {
+          return {
+            content: "",
+            toolCalls: [
+              {
+                id: "call_recovered_" + Date.now(),
+                name: gen.name,
+                args:
+                  typeof gen.arguments === "string"
+                    ? gen.arguments
+                    : JSON.stringify(gen.arguments || {}),
+              },
+            ],
+          };
+        }
+      }
+    } catch (e) {}
     const err = new Error("Groq request failed");
     err.status = res.status;
     throw err;
@@ -720,13 +773,13 @@ async function callGroq(apiKey, model, messages, withTools, signal) {
   };
 }
 
-async function callGroqWithFallback(apiKey, messages, withTools, makeSignal) {
+async function callGroqWithFallback(apiKey, messages, makeSignal) {
   try {
-    return await callGroq(apiKey, PRIMARY_MODEL, messages, withTools, makeSignal());
+    return await callGroq(apiKey, PRIMARY_MODEL, messages, makeSignal());
   } catch (err) {
     if (err && err.name === "AbortError") throw err;
     if (err.status === 401 || err.status === 403) throw err;
-    return await callGroq(apiKey, FALLBACK_MODEL, messages, withTools, makeSignal());
+    return await callGroq(apiKey, FALLBACK_MODEL, messages, makeSignal());
   }
 }
 
@@ -843,6 +896,7 @@ module.exports = async function handler(req, res) {
     );
 
     if (first.toolCalls.length) {
+      let searchCount = 0;
       async function runToolCalls(calls, roundTag, assistantContent) {
         working.push({
           role: "assistant",
@@ -860,11 +914,15 @@ module.exports = async function handler(req, res) {
           const args = parseArgs(t.args);
           sendEvent({ status: toolStatus(t.name, args) });
           let toolResult;
-          if (Date.now() - startedAt > DEADLINE_MS - 15000) {
+          if (t.name === "web_search" && searchCount >= 2) {
+            toolResult =
+              "Search limit reached for this answer. Use the results you already have and answer now.";
+          } else if (Date.now() - startedAt > DEADLINE_MS - 15000) {
             toolResult =
               "Skipped to stay within the time limit. Answer with what you already have.";
           } else {
             toolResult = await executeTool(t.name, args);
+            if (t.name === "web_search") searchCount++;
           }
           lastToolResult = cleanText(String(toolResult));
           working.push({
@@ -893,35 +951,37 @@ module.exports = async function handler(req, res) {
       }
 
       let answer = "";
-      let toolFlowFailed = false;
-      for (let round = 0; round < 3; round++) {
+      let nudged = false;
+      for (let round = 0; round < 4; round++) {
         const remaining = DEADLINE_MS - (Date.now() - startedAt);
-        const withTools = remaining > 15000 && round < 2;
+        if ((remaining < 15000 || round === 3) && !nudged) {
+          working.push({
+            role: "user",
+            content:
+              "Now answer my question using the information above. Do not call any tools in this reply. Cite sources with markdown links when URLs are present.",
+          });
+          nudged = true;
+        }
         let res2;
         try {
-          res2 = await callGroqWithFallback(
-            apiKey,
-            working,
-            withTools,
-            roundSignal
-          );
+          res2 = await callGroqWithFallback(apiKey, working, roundSignal);
         } catch (e) {
           if (e && e.name === "AbortError" && controller.signal.aborted) throw e;
           console.error(
             "[echo] tool-flow call failed, status=" + (e && e.status ? e.status : "none")
           );
-          toolFlowFailed = true;
           break;
         }
         if (res2.content) answer = res2.content;
         if (!res2.toolCalls.length) break;
         await runToolCalls(res2.toolCalls, "n" + round, res2.content);
+        if (nudged && round === 3) break;
       }
 
       if (!answer && lastToolResult) {
-        // Plain-answer fallback: no tool messages at all, just the
-        // question plus what the tools found. Bypasses any tool-format
-        // issue and guarantees a composed answer.
+        // Plain-answer fallback: fresh context with just the question
+        // and what the tools found (tools stay available to avoid the
+        // tool_choice rejection; the instruction tells it to answer).
         try {
           const plain = [{ role: "system", content: systemPrompt() }]
             .concat(history)
@@ -929,14 +989,13 @@ module.exports = async function handler(req, res) {
               {
                 role: "user",
                 content:
-                  "Use the following information from web tools to answer my previous question. Cite sources with markdown links when URLs are present.\n\n" +
+                  "Use the following information from web tools to answer my previous question now. Do not call any tools in this reply. Cite sources with markdown links when URLs are present.\n\n" +
                   lastToolResult.slice(0, 4000),
               },
             ]);
           const plainRes = await callGroqWithFallback(
             apiKey,
             plain,
-            false,
             roundSignal
           );
           if (plainRes.content) answer = plainRes.content;
