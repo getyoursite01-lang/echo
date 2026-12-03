@@ -105,10 +105,52 @@ const TOOLS = [
   },
 ];
 
-function systemPrompt() {
+function buildSearchQuery(text) {
+  let q = String(text || "")
+    .replace(/^\s*(найди|поищи|погугли|find|search for|search)\b[:,]?\s*/i, "")
+    .replace(/[?!.,;]+$/g, "")
+    .trim();
+  const dict = [
+    [/барбершопах|барбершоп|барбершопы/gi, "barbershop"],
+    [/стрижка|стрижки|стрижку/gi, "haircut"],
+    [/сиракьюс|сиракузы/gi, "Syracuse"],
+    [/сколько стоит|стоимость|цены|цена/gi, "price"],
+    [/кафе/gi, "cafe"],
+    [/ресторан/gi, "restaurant"],
+    [/магазин/gi, "store"],
+    [/купить/gi, "buy"],
+    [/часы работы/gi, "hours"],
+    [/адрес/gi, "address"],
+    [/меню/gi, "menu"],
+    [/услуги/gi, "services"],
+  ];
+  for (const pair of dict) {
+    q = q.replace(pair[0], pair[1]);
+  }
+  q = q.replace(/\s+/g, " ").trim();
+  if (q.length > 140) q = q.slice(0, 140);
+  return q || String(text || "").slice(0, 140);
+}
+
+function extractResultUrls(resultsText) {
+  const urls = [];
+  const re = /\]\((https?:[^)\s]+)\)/g;
+  let m;
+  while ((m = re.exec(String(resultsText || ""))) !== null) {
+    if (urls.indexOf(m[1]) === -1) urls.push(m[1]);
+  }
+  return urls;
+}
+
+function detectLang(text) {
+  return /[\u0400-\u04FF]/.test(String(text || "")) ? "Russian" : "English";
+}
+
+function systemPrompt(lang) {
   const today = new Date().toISOString().slice(0, 10);
   return [
     "You are Echo, a helpful AI assistant. Answer in the same language the user writes in.",
+    "The user's language is " + (lang || "English") + ". Write your whole reply in " + (lang || "English") + ", including when you summarize tool results. (Website code you generate still follows the website language rule below.)",
     "Today's date is " + today + " (UTC).",
     "Be natural and helpful: give complete, thorough answers with the useful detail, not one-liners, unless the user asks for a short answer. Use markdown formatting (headings, lists, tables, code blocks) when it makes the answer clearer. If a request is ambiguous, make a sensible choice, state it in one short line, and continue instead of asking many questions.",
     "You have tools: web_search, fetch_url, generate_image, calculator, and get_weather. Use get_weather for any weather question. Use web_search whenever the answer depends on current or local information (news, prices, businesses, schedules, recent events, product details). Search with specific queries (business type, city, and words like price, menu, or hours). For price questions, always open at least one promising result with fetch_url before answering, and report the business name, the price, and the source link; if an opened page lists no price, say so for that business and open another result. When web_search returns results, base your answer on them and cite the sources with markdown links; never claim you cannot search in real time when the tool returned results. Use generate_image when the user asks for a picture, logo, or illustration, and include the returned image in your reply with markdown image syntax. Use calculator for arithmetic instead of computing in your head, and report the exact number the calculator returns.",
@@ -984,7 +1026,9 @@ module.exports = async function handler(req, res) {
   }
 
   const history = budgetMessages(cleaned);
-  const working = [{ role: "system", content: systemPrompt() }].concat(history);
+  const lastUserText = cleaned[cleaned.length - 1].content;
+  const userLang = detectLang(lastUserText);
+  const working = [{ role: "system", content: systemPrompt(userLang) }].concat(history);
 
   const controller = new AbortController();
   let finished = false;
@@ -1027,6 +1071,40 @@ module.exports = async function handler(req, res) {
     }
   }
   try {
+    // Deterministic pre-search: for obvious search/price questions, fetch
+    // results server-side so the answer does not depend on the model
+    // choosing to call the search tool.
+    const searchIntent = /(найди|поищи|погугли|сколько стоит|цена|цены|стоимость|купить|find|search|price|cost|how much|cheapest|near me)/i;
+    const weatherIntent = /(погода|прогноз|weather|forecast)/i;
+    if (searchIntent.test(lastUserText) && !weatherIntent.test(lastUserText)) {
+      sendEvent({ status: "Searching the web..." });
+      const query = buildSearchQuery(lastUserText);
+      const results = await webSearch(query);
+      if (results && results.indexOf("Search is unavailable") !== 0) {
+        let context = results;
+        const priceIntent = /(стоит|цена|цены|стоимость|price|cost|how much)/i.test(lastUserText);
+        if (priceIntent && results.indexOf("$") === -1) {
+          const urls = extractResultUrls(results).slice(0, 2);
+          for (const u of urls) {
+            try {
+              sendEvent({ status: "Reading " + new URL(u).hostname });
+            } catch (e) {}
+            const pageText = await fetchUrl(u);
+            context += "\n\nOpened page " + u + ":\n" + String(pageText).slice(0, 2500);
+          }
+        }
+        lastToolResult = context;
+        working.push({
+          role: "system",
+          content:
+            "Web search results for the user's question (already fetched for you):\n\n" +
+            context +
+            "\n\nAnswer the user's question using this information. Name the businesses and prices you found and cite sources with markdown links. If a price is not listed anywhere, say which businesses you checked and that their prices are not published online. You may open more pages with fetch_url if needed. Never refuse or say you have no data when results are provided above.",
+        });
+      }
+      sendEvent({ status: null });
+    }
+
     // Round 0 streams, so plain chat feels instant. If the model calls
     // tools, switch to non-streaming rounds: fully-formed tool calls and
     // final answers are more reliable with long tool results.
@@ -1126,7 +1204,7 @@ module.exports = async function handler(req, res) {
         // and what the tools found (tools stay available to avoid the
         // tool_choice rejection; the instruction tells it to answer).
         try {
-          const plain = [{ role: "system", content: systemPrompt() }]
+          const plain = [{ role: "system", content: systemPrompt(userLang) }]
             .concat(history)
             .concat([
               {
