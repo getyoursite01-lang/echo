@@ -316,6 +316,24 @@ function parseBrave(html) {
   return results;
 }
 
+function parseMojeek(html) {
+  const results = [];
+  const seen = new Set();
+  const re = /<a[^>]+class="title"[^>]+href="([^"]+)"[^>]*>([\s\S]*?)<\/a>([\s\S]{0,600}?)(?=<a[^>]+class="title"|$)/g;
+  let m;
+  while ((m = re.exec(html)) !== null && results.length < 8) {
+    const url = m[1].replace(/&amp;/g, "&");
+    const title = stripTags(m[2]);
+    const snipMatch = m[3].match(/<p[^>]*>([\s\S]*?)<\/p>/);
+    const snippet = snipMatch ? stripTags(snipMatch[1]) : "";
+    if (title && /^https?:\/\//.test(url) && !seen.has(url)) {
+      seen.add(url);
+      results.push({ title: title, url: url, snippet: snippet });
+    }
+  }
+  return results;
+}
+
 const SEARCH_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36";
 
@@ -326,33 +344,39 @@ function isSpamResult(url) {
   );
 }
 
-async function webSearch(query) {
-  const attempts = [
-    {
-      url: "https://html.duckduckgo.com/html/",
-      method: "POST",
-      body: "q=" + encodeURIComponent(query) + "&kl=us-en",
-      parse: parseDdg,
-    },
-    {
-      url:
-        "https://search.brave.com/search?q=" +
-        encodeURIComponent(query) +
-        "&source=web&country=us",
-      parse: parseBrave,
-    },
-    {
-      url:
-        "https://www.bing.com/search?q=" +
-        encodeURIComponent(query) +
-        "&mkt=en-US&cc=US&setlang=en-US",
-      parse: parseBing,
-    },
-    {
-      url: "https://html.duckduckgo.com/html/?q=" + encodeURIComponent(query),
-      parse: parseDdg,
-    },
-  ];
+function scoreResults(query, results) {
+  const keywords = String(query)
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter(function (w) {
+      return w.length > 3;
+    });
+  return results.map(function (r) {
+    const hay = (r.title + " " + r.snippet).toLowerCase();
+    let score = 0;
+    for (const k of keywords) {
+      if (hay.indexOf(k) !== -1) score++;
+    }
+    return { r: r, score: score };
+  });
+}
+
+function formatResults(query, results) {
+  return cleanText(
+    "Web search results for \"" + query + "\":\n" +
+      results
+        .map(function (r, i) {
+          return (
+            i + 1 + ". [" + r.title + "](" + r.url + ")" +
+            (r.snippet ? " — " + r.snippet : "")
+          );
+        })
+        .join("\n")
+  ).slice(0, 2800);
+}
+
+async function runSearchAttempts(query, attempts) {
+  let best = null; // {results, scoreSum}
   for (const attempt of attempts) {
     try {
       const options = {
@@ -371,55 +395,87 @@ async function webSearch(query) {
       const res = await fetch(attempt.url, options);
       if (!res.ok) continue;
       const html = await res.text();
-      let results = attempt
+      const results = attempt
         .parse(html)
         .filter(function (r) {
           return !isSpamResult(r.url);
         });
-      if (results.length) {
-        // Prefer results that actually mention the query's key terms;
-        // generic city/entity pages score zero and are dropped when
-        // enough relevant results exist.
-        const keywords = String(query)
-          .toLowerCase()
-          .split(/[^a-z0-9]+/)
-          .filter(function (w) {
-            return w.length > 3;
-          });
-        const scored = results.map(function (r) {
-          const hay = (r.title + " " + r.snippet).toLowerCase();
-          let score = 0;
-          for (const k of keywords) {
-            if (hay.indexOf(k) !== -1) score++;
-          }
-          return { r: r, score: score };
-        });
-        const relevant = scored.filter(function (s) {
-          return s.score >= 2;
-        });
-        if (relevant.length >= 3) {
-          results = relevant.map(function (s) {
+      if (!results.length) continue;
+      const scored = scoreResults(query, results);
+      const scoreSum = scored.reduce(function (a, s) {
+        return a + s.score;
+      }, 0);
+      const relevant = scored.filter(function (s) {
+        return s.score >= 2;
+      });
+      if (relevant.length >= 3) {
+        return {
+          results: relevant.map(function (s) {
             return s.r;
-          });
-        } else if (relevant.length === 0 && keywords.length >= 2) {
-          // Nothing relevant from this engine; try the next one.
-          continue;
-        }
-        return cleanText(
-          "Web search results for \"" + query + "\":\n" +
-            results
-              .map(function (r, i) {
-                return (
-                  i + 1 + ". [" + r.title + "](" + r.url + ")" +
-                  (r.snippet ? " — " + r.snippet : "")
-                );
-              })
-              .join("\n")
-        ).slice(0, 2800);
+          }),
+          scoreSum: scoreSum,
+          strong: true,
+        };
+      }
+      if (!best || scoreSum > best.scoreSum) {
+        best = { results: results, scoreSum: scoreSum, strong: false };
       }
     } catch (e) {
       // Try the next search engine.
     }
+  }
+  return best;
+}
+
+function searchAttempts(query) {
+  return [
+    {
+      url: "https://www.mojeek.com/search?q=" + encodeURIComponent(query),
+      parse: parseMojeek,
+    },
+    {
+      url: "https://html.duckduckgo.com/html/",
+      method: "POST",
+      body: "q=" + encodeURIComponent(query) + "&kl=us-en",
+      parse: parseDdg,
+    },
+    {
+      url: "https://lite.duckduckgo.com/lite/?q=" + encodeURIComponent(query),
+      parse: parseDdg,
+    },
+    {
+      url:
+        "https://search.brave.com/search?q=" +
+        encodeURIComponent(query) +
+        "&source=web&country=us",
+      parse: parseBrave,
+    },
+    {
+      url:
+        "https://www.bing.com/search?q=" +
+        encodeURIComponent(query) +
+        "&mkt=en-US&cc=US&setlang=en-US",
+      parse: parseBing,
+    },
+  ];
+}
+
+async function webSearch(query) {
+  let outcome = await runSearchAttempts(query, searchAttempts(query));
+  if (!outcome || !outcome.strong) {
+    // One retry with a more specific query.
+    const retryQuery = query + " services prices";
+    const retry = await runSearchAttempts(
+      retryQuery,
+      searchAttempts(retryQuery).slice(0, 3)
+    );
+    if (retry && (!outcome || retry.scoreSum > outcome.scoreSum)) {
+      outcome = retry;
+      query = retryQuery;
+    }
+  }
+  if (outcome && outcome.results.length) {
+    return formatResults(query, outcome.results);
   }
   return "Search is unavailable right now. Answer from your knowledge and mention that you could not search the web.";
 }
