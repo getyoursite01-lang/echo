@@ -636,7 +636,9 @@
         <div class="chat-list" id="chatList"></div>
         <h2>Published sites</h2>
         <div class="pub-list" id="pubList"></div>
-        <p class="sidebar-note">Chats and published sites are saved only in this browser.</p>
+        <h2>Memory</h2>
+        <div class="pub-list" id="factList"></div>
+        <p class="sidebar-note">Chats, published sites, and memory are saved only in this browser. Tell Echo "запомни ..." or "remember ..." to save a fact.</p>
       </aside>
       <button type="button" class="backdrop" id="backdrop" aria-label="Close chat list"></button>
 
@@ -1499,7 +1501,8 @@
 
           controller = ("AbortController" in window) ? new AbortController() : null;
           var payload = {
-            messages: chat.messages.map(function (m) { return { role: m.role, content: m.content }; })
+            messages: chat.messages.map(function (m) { return { role: m.role, content: m.content }; }),
+            facts: loadFacts()
           };
 
           var fullText = "";
@@ -1642,6 +1645,57 @@
             });
         }
 
+        /* ---------- memory (facts the user asked Echo to remember) ---------- */
+        var FACTS_KEY = "echo-facts-v1";
+        var factList = document.getElementById("factList");
+
+        function loadFacts() {
+          try {
+            var raw = localStorage.getItem(FACTS_KEY);
+            var arr = raw ? JSON.parse(raw) : [];
+            return Array.isArray(arr) ? arr.filter(function (f) { return typeof f === "string"; }) : [];
+          } catch (e) {
+            return [];
+          }
+        }
+
+        function saveFacts(facts) {
+          try { localStorage.setItem(FACTS_KEY, JSON.stringify(facts.slice(-20))); } catch (e) {}
+          renderFacts();
+        }
+
+        function renderFacts() {
+          if (!factList) return;
+          var facts = loadFacts();
+          factList.innerHTML = "";
+          if (!facts.length) {
+            var empty = document.createElement("p");
+            empty.className = "sidebar-note";
+            empty.textContent = "Nothing remembered yet.";
+            factList.appendChild(empty);
+            return;
+          }
+          facts.forEach(function (fact, idx) {
+            var row = document.createElement("div");
+            row.className = "pub-item";
+            var span = document.createElement("span");
+            span.textContent = fact;
+            var del = document.createElement("button");
+            del.type = "button";
+            del.className = "pub-del";
+            del.textContent = "×";
+            del.title = "Forget";
+            del.addEventListener("click", function () {
+              var next = loadFacts();
+              next.splice(idx, 1);
+              saveFacts(next);
+            });
+            row.appendChild(span);
+            row.appendChild(del);
+            factList.appendChild(row);
+          });
+        }
+
         function sendMessage(text) {
           var content = (text || "").trim();
           if (!content || sending) return;
@@ -1657,6 +1711,21 @@
           autoResize();
           updateSendBtn();
           scrollToBottom();
+          var rememberMatch = content.match(/^(?:запомни|remember)[:,]?\s+(.+)$/i);
+          if (rememberMatch) {
+            var fact = rememberMatch[1].trim().slice(0, 200);
+            var facts = loadFacts();
+            if (facts.indexOf(fact) === -1) facts.push(fact);
+            saveFacts(facts);
+            var reply = /[\u0400-\u04FF]/.test(content)
+              ? "Запомнил: " + fact + ". Буду учитывать это в следующих разговорах."
+              : "Remembered: " + fact + ". I will use it in future chats.";
+            chat.messages.push({ role: "assistant", content: reply });
+            chat.updatedAt = Date.now();
+            saveChats();
+            renderAll();
+            return;
+          }
           requestReply();
         }
 
@@ -1713,6 +1782,7 @@
         loadPublished();
         renderChatList();
         renderPubList();
+        renderFacts();
         renderAll();
         autoResize();
         updateSendBtn();
