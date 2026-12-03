@@ -149,12 +149,18 @@ function checkHtmlCode(html) {
           "."
       );
     }
-    if (
-      /<title>[^<]*(game|2048|snake|tetris)/i.test(html) &&
-      js.indexOf("addEventListener") === -1 &&
-      js.indexOf("onclick") === -1
-    ) {
-      issues.push("The game has no event listeners, so its controls cannot work.");
+    if (/<title>[^<]*(game|2048|snake|tetris)/i.test(html)) {
+      if (js.indexOf("addEventListener") === -1 && js.indexOf("onclick") === -1) {
+        issues.push("The game has no event listeners, so its controls cannot work.");
+      }
+      if (!/<button/i.test(html) || !/[←↑→↓▲▼◀▶]|&#859[0-9];|&[lrud]arr;|aria-label="(up|down|left|right)"/i.test(html)) {
+        issues.push(
+          "The game has no visible on-screen direction buttons (← ↑ → ↓); phone players need them."
+        );
+      }
+      if (js.indexOf("touchstart") === -1 && js.indexOf("touchend") === -1) {
+        issues.push("The game has no touch/swipe controls for phones.");
+      }
     }
   }
   return issues;
@@ -263,8 +269,8 @@ function systemPrompt(lang) {
     "Write math in plain text (for example 1234 * 5678 = 6,999,652). Never use LaTeX notation such as \\(...\\), \\[...\\], or $...$.",
     "When the user asks for a website or web page, output one complete, self-contained HTML file in a single ```html code block, with all CSS and JavaScript inline. Always write the website itself (all visible text: headings, menus, buttons, labels, descriptions) in English, even when the request is in another language, unless the user explicitly asks for a different language. Your chat explanation around the code block stays in the user's language. Make every section visible on the page itself: navigation links should scroll to sections, and content must not be hidden behind tabs or accordions unless the user asks for that. Before the code block, write one short sentence saying what you made. After the code block, briefly note what the user can change (texts, prices, colors) and remind them they can press Publish under the code to get a public link, or Update site to refresh an already published page. In generated websites, use clearly marked placeholder contact details such as +1 (555) 000-0000 and 123 Main Street so the owner knows what to replace. If the user asks for real details (for example a real business), search the web for them first.",
     "When the user asks for other code, put it in a fenced code block with the language name, and add a brief explanation of how it works.",
-    "Code quality rules for everything you generate: produce complete working code, never placeholder or TODO logic. Before finishing, mentally run through the logic: every function you call must be defined, every button and control must be wired to a handler, every variable must exist, and there must be no syntax errors. For games, always include a short how-to-play line, a score display, a restart button, keyboard controls AND touch/swipe controls, and clear win and lose states; implement the core rules exactly (for example, in 2048 equal tiles merge only once per move, a new tile appears after each valid move, the score grows by merged values, and the game ends when no moves remain).",
-    "When the user asks for a chat, messenger, or multiplayer feature, use this built-in relay API, which really delivers messages between devices: send with POST https://echo-lilac-iota.vercel.app/api/room and JSON body {room, name, type: 'msg', text}; also POST type 'join' when entering a room and type 'leave' when leaving. Receive with GET https://echo-lilac-iota.vercel.app/api/room?room=CODE&since=TIMESTAMP, which returns {messages: [{id, type, name, text, ts}]}. Poll every 2 seconds, dedupe by id, and show join/leave entries as small system lines. Room codes are 8 characters (A-Z, 0-9): generate a random code for a new chat, show it big with a copy button, and let the other person join by pasting the code or opening a ?room=CODE link. Never build chat on localStorage alone: it cannot reach other devices.",
+    "Code quality rules for everything you generate: produce complete working code, never placeholder or TODO logic. Before finishing, mentally run through the logic: every function you call must be defined, every button and control must be wired to a handler, every variable must exist, and there must be no syntax errors. For games, always include a short how-to-play line, a score display, a restart button, keyboard controls, visible on-screen direction buttons (← ↑ → ↓) that work with mouse and touch, AND touch/swipe controls, and clear win and lose states; implement the core rules exactly (for example, in 2048 equal tiles merge only once per move, a new tile appears after each valid move, the score grows by merged values, and the game ends when no moves remain).",
+    "When the user asks for a chat, messenger, or multiplayer feature, use this built-in relay API, which really delivers messages between devices: send with POST https://echo-lilac-iota.vercel.app/api/room and JSON body {room, name, type: 'msg', text}; also POST type 'join' when entering a room and type 'leave' when leaving. Receive with GET https://echo-lilac-iota.vercel.app/api/room?room=CODE&since=TIMESTAMP, which returns {messages: [{id, type, name, text, ts}]}. Poll every 2 seconds, dedupe by id, render join/leave entries as small centered system lines (for example 'Bob joined'), never as empty messages, and skip any message whose text is empty. Room codes are 8 characters (A-Z, 0-9): generate a random code for a new chat, show it big with a copy button, and let the other person join by pasting the code or opening a ?room=CODE link. Never build chat on localStorage alone: it cannot reach other devices.",
   ].join("\n\n");
 }
 
@@ -512,6 +518,20 @@ function isSpamResult(url) {
   );
 }
 
+const STATE_CODES = ["AL","AK","AZ","AR","CA","CO","CT","DE","FL","GA","HI","ID","IL","IN","IA","KS","KY","LA","ME","MD","MA","MI","MN","MS","MO","MT","NE","NV","NH","NJ","NM","NC","ND","OH","OK","OR","PA","RI","SC","SD","TN","TX","UT","VT","VA","WA","WV","WI","WY","DC"];
+
+function queryState(query) {
+  const q = " " + String(query).toLowerCase() + " ";
+  if (
+    q.indexOf(" syracuse ") !== -1 ||
+    q.indexOf(" ny ") !== -1 ||
+    q.indexOf(" new york ") !== -1
+  ) {
+    return "NY";
+  }
+  return null;
+}
+
 function scoreResults(query, results) {
   const keywords = String(query)
     .toLowerCase()
@@ -519,11 +539,29 @@ function scoreResults(query, results) {
     .filter(function (w) {
       return w.length > 3;
     });
+  const wanted = queryState(query);
   return results.map(function (r) {
     const hay = (r.title + " " + r.snippet).toLowerCase();
     let score = 0;
     for (const k of keywords) {
       if (hay.indexOf(k) !== -1) score++;
+    }
+    if (wanted) {
+      // Search engines geolocate to the server (Virginia), so results
+      // for other states must be pushed down hard.
+      const hasWanted =
+        hay.indexOf("syracuse") !== -1 ||
+        hay.indexOf(", ny") !== -1 ||
+        hay.indexOf("new york") !== -1;
+      let hasOther = false;
+      for (const code of STATE_CODES) {
+        if (code !== wanted && hay.indexOf(", " + code.toLowerCase()) !== -1) {
+          hasOther = true;
+          break;
+        }
+      }
+      if (hasWanted) score += 3;
+      if (hasOther && !hasWanted) score -= 6;
     }
     return { r: r, score: score };
   });
@@ -1162,6 +1200,7 @@ module.exports = async function handler(req, res) {
       lastUserText
     );
   let pendingAnswer = null;
+  let buffered = codeIntent;
 
   const controller = new AbortController();
   let finished = false;
@@ -1231,22 +1270,25 @@ module.exports = async function handler(req, res) {
         let context = results;
         const priceIntent = /(стоит|цена|цены|стоимость|price|cost|how much)/i.test(lastUserText);
         if (priceIntent && results.indexOf("$") === -1) {
-          const urls = extractResultUrls(results).slice(0, 2);
+          const urls = extractResultUrls(results).slice(0, 3);
           for (const u of urls) {
             try {
               sendEvent({ status: "Reading " + new URL(u).hostname });
             } catch (e) {}
             const pageText = await fetchUrl(u);
-            context += "\n\nOpened page " + u + ":\n" + String(pageText).slice(0, 2500);
+            context += "\n\nOpened page " + u + ":\n" + String(pageText).slice(0, 3500);
           }
         }
         lastToolResult = context;
+        buffered = true;
         working.push({
           role: "system",
           content:
             "Web search results for the user's question (already fetched for you):\n\n" +
             context +
-            "\n\nAnswer the user's question using this information. Name the businesses and prices you found and cite sources with markdown links. If a price is not listed anywhere, say which businesses you checked and that their prices are not published online. You may open more pages with fetch_url if needed. Never refuse or say you have no data when results are provided above.",
+            "\n\nAnswer the user's question using this information. Write your reply in " +
+            userLang +
+            ". Name the businesses and prices you found and cite sources with markdown links. If a price is not listed anywhere, say which businesses you checked and that their prices are not published online. You may open more pages with fetch_url if needed. Never refuse or say you have no data when results are provided above.",
         });
       }
       sendEvent({ status: null });
@@ -1278,9 +1320,9 @@ module.exports = async function handler(req, res) {
       working,
       "auto",
       roundSignal,
-      codeIntent ? function () {} : onDelta
+      buffered ? function () {} : onDelta
     );
-    if (codeIntent && !first.toolCalls.length) {
+    if (buffered && !first.toolCalls.length) {
       pendingAnswer = first.content || "";
     }
 
@@ -1325,7 +1367,7 @@ module.exports = async function handler(req, res) {
       await runToolCalls(first.toolCalls, "0", first.content);
 
       function sendAnswer(text) {
-        if (codeIntent) {
+        if (buffered) {
           pendingAnswer = text;
           return;
         }
@@ -1392,8 +1434,9 @@ module.exports = async function handler(req, res) {
       if (answer) sendAnswer(answer);
     }
 
-    if (codeIntent && pendingAnswer) {
-      const htmlBlock = extractHtmlBlock(pendingAnswer);
+    if (buffered && pendingAnswer) {
+      if (codeIntent) {
+        const htmlBlock = extractHtmlBlock(pendingAnswer);
       if (htmlBlock) {
         const issues = checkHtmlCode(htmlBlock);
         if (issues.length) {
@@ -1427,6 +1470,33 @@ module.exports = async function handler(req, res) {
             if (e && e.name === "AbortError" && controller.signal.aborted) throw e;
           }
           sendEvent({ status: null });
+        }
+        }
+      }
+      if (userLang === "Russian") {
+        const letters = pendingAnswer.replace(/[^A-Za-z\u0400-\u04FF]/g, "");
+        const cyr = (pendingAnswer.match(/[\u0400-\u04FF]/g) || []).length;
+        if (letters.length > 40 && cyr / letters.length < 0.3) {
+          try {
+            const tr = await callGroqWithFallback(
+              apiKey,
+              [
+                {
+                  role: "system",
+                  content:
+                    "You translate answers into Russian. Keep all links, names, and prices exactly as they are. Reply with the translation only.",
+                },
+                {
+                  role: "user",
+                  content: "Translate this answer into Russian:\n\n" + pendingAnswer,
+                },
+              ],
+              roundSignal
+            );
+            if (tr.content) pendingAnswer = tr.content;
+          } catch (e) {
+            if (e && e.name === "AbortError" && controller.signal.aborted) throw e;
+          }
         }
       }
       sendChunked(pendingAnswer);
