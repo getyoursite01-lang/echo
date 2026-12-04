@@ -1569,7 +1569,7 @@ module.exports = async function handler(req, res) {
             content:
               "Answer the user's question using ONLY the information below. Write in " +
               userLang +
-              ". Name the businesses and prices you found and cite sources with markdown links. If prices are not listed, say which businesses you checked and that their prices are not published online. Do not dump the raw results.\n\n" +
+              ". GROUNDING RULES: use ONLY business names, prices and URLs that appear below; copy every price exactly; never invent a name, price or URL; if a price is not below, say it is not listed online. Cite sources with markdown links using the exact URLs below. Do not dump the raw results.\n\n" +
               lastToolResult.slice(0, 4000),
           },
         ],
@@ -1580,6 +1580,40 @@ module.exports = async function handler(req, res) {
       }
     } catch (e) {}
     return header + lastToolResult.slice(0, 2000);
+  }
+  // Grounding sanitizer for search answers: remove links and prices the
+  // model invented (not present in the fetched sources). Invented URLs
+  // lose their link (text stays); invented $ amounts become an honest
+  // "not listed" note.
+  function sanitizeSearchAnswer(text, sources) {
+    if (!text || !sources) return text;
+    const srcUrls = new Set();
+    const srcHosts = new Set();
+    for (const m of sources.matchAll(/https?:\/\/[^\s)>\]"']+/g)) {
+      const u = m[0].replace(/[.,;]+$/, "");
+      srcUrls.add(u);
+      try { srcHosts.add(new URL(u).hostname.replace(/^www\./, "")); } catch (e) {}
+    }
+    const srcNumbers = new Set(
+      (sources.match(/\d+(?:[.,]\d+)?/g) || []).map((n) => n.replace(",", "."))
+    );
+    let out = text.replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, (m, label, url) => {
+      let host = "";
+      try { host = new URL(url).hostname.replace(/^www\./, ""); } catch (e) {}
+      return srcUrls.has(url) || srcHosts.has(host) ? m : label;
+    });
+    out = out.replace(/(^|[\s(])(https?:\/\/[^\s)>\]"']+)/g, (m, pre, url) => {
+      let host = "";
+      try { host = new URL(url.replace(/[.,;]+$/, "")).hostname.replace(/^www\./, ""); } catch (e) {}
+      return srcUrls.has(url.replace(/[.,;]+$/, "")) || srcHosts.has(host) ? m : pre + host;
+    });
+    const notListed = userLang === "Russian" ? "цена не указана онлайн" : "price not listed online";
+    out = out.replace(/\$\s?(\d+(?:[.,]\d+)?)(?:\s?[–—-]\s?\$?\s?(\d+(?:[.,]\d+)?))?/g, (m, a, b) => {
+      const okA = srcNumbers.has(String(a).replace(",", "."));
+      const okB = !b || srcNumbers.has(String(b).replace(",", "."));
+      return okA && okB ? m : notListed;
+    });
+    return out;
   }
   const startedAt = Date.now();
   function onDelta(delta) {
@@ -1621,7 +1655,7 @@ module.exports = async function handler(req, res) {
       const results = await webSearch(query);
       if (results && results.indexOf("Search is unavailable") !== 0) {        let context = results;
         const priceIntent = /(стоит|цена|цены|стоимость|price|cost|how much)/i.test(lastUserText);
-        if (priceIntent && results.indexOf("$") === -1) {
+        if (priceIntent) {
           const urls = extractResultUrls(results).slice(0, 3);
           for (const u of urls) {
             try {
@@ -1650,7 +1684,7 @@ module.exports = async function handler(req, res) {
             context +
             "\n\nAnswer the user's question using this information. Write your reply in " +
             userLang +
-            ". Name the businesses and prices you found and cite sources with markdown links. If a price is not listed anywhere, say which businesses you checked and that their prices are not published online. You may open more pages with fetch_url if needed. Never refuse or say you have no data when results are provided above.",
+            ". GROUNDING RULES: use ONLY business names, prices and URLs that appear in the results and opened pages above. Copy every price exactly from the sources. Never invent a business name, a price, or a URL. If a business's price is not in the sources, write that its price is not listed online instead of guessing a number. Cite sources with markdown links using the exact URLs from above. You may open more pages with fetch_url if needed. Never refuse or say you have no data when results are provided above.",
         });
       } else {
         buffered = true;
@@ -1819,7 +1853,7 @@ module.exports = async function handler(req, res) {
                 content:
                   "Use this information to answer my question now, in " +
                   userLang +
-                  ". Name the businesses and prices you found and cite sources with markdown links. If prices are not published, say which businesses you checked and that their prices are not online.\n\n" +
+                  ". GROUNDING RULES: use ONLY business names, prices and URLs that appear in the information below; copy every price exactly; never invent a name, price or URL; if a price is not below, say it is not listed online. Cite sources with markdown links using the exact URLs below.\n\n" +
                   lastToolResult.slice(0, 4000),
               },
             ]),
@@ -1910,11 +1944,14 @@ module.exports = async function handler(req, res) {
           }
         }
       }
+      if (!codeIntent && lastToolResult) {
+        pendingAnswer = sanitizeSearchAnswer(pendingAnswer, lastToolResult);
+      }
       sendChunked(pendingAnswer);
     }
 
     if (!sentAny && lastToolResult) {
-      sendEvent({ delta: await composeFromResults() });
+      sendEvent({ delta: sanitizeSearchAnswer(await composeFromResults(), lastToolResult) });
       sentAny = true;
     }
     if (!sentAny) {
