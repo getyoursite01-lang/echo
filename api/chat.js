@@ -1656,7 +1656,14 @@ module.exports = async function handler(req, res) {
       if (results && results.indexOf("Search is unavailable") !== 0) {        let context = results;
         const priceIntent = /(стоит|цена|цены|стоимость|price|cost|how much)/i.test(lastUserText);
         if (priceIntent) {
-          const urls = extractResultUrls(results).slice(0, 3);
+          // Booking platforms (Booksy/Acuity) and Yelp carry real prices;
+          // read those pages first, and read more of them.
+          const urls = extractResultUrls(results)
+            .sort((a, b) => {
+              const score = (u) => (/booksy|acuityscheduling|squareup/i.test(u) ? 0 : /yelp/i.test(u) ? 1 : 2);
+              return score(a) - score(b);
+            })
+            .slice(0, 5);
           for (const u of urls) {
             try {
               sendEvent({ status: "Reading " + new URL(u).hostname });
